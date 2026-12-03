@@ -1,4 +1,4 @@
-import asyncio, json, os, re, logging, secrets, base64, math, time, glob
+import asyncio, json, os, re, logging, secrets, base64, math, time
 from collections import deque
 from pathlib import Path
 from html import escape
@@ -33,7 +33,7 @@ def load():
 
 class Rover:
     def __init__(self):
-        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.flash_task=None;self.flash_log=deque(maxlen=300);self.flash_status="idle";self.angle=self.c["tiltHome"]
+        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.angle=self.c["tiltHome"]
     def stop(self): self.left=self.right=0
     def config_ready(self): return bool(self.c["board"] and self.c["host"] and self.c["token"])
     def output(self):
@@ -81,7 +81,7 @@ class Rover:
     async def heartbeat(self):
         last=None
         while True:
-            if self.config_ready() and not (self.flash_task and not self.flash_task.done()):
+            if self.config_ready():
                 if not self.connected and time.monotonic()>self.test_until: self.stop()
                 try: await self.apply()
                 except RuntimeError: pass
@@ -141,7 +141,6 @@ async def index(req):
     return web.FileResponse("/app/ui.html")
 async def configure(req):
     data=await req.json()
-    if r.flash_task and not r.flash_task.done(): return web.json_response({"error":"Flashing in progress"},status=409)
     try:
         c=validate(data)
         r.stop();r.connected=False
@@ -159,7 +158,7 @@ async def status(req):
             async with r.session.get("http://"+r.c["board"]+"/status",auth=BasicAuth("admin",r.c["token"])) as response:
                 response.raise_for_status();board=await response.json()
         except Exception: pass
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=board,maintenance=r.maintenance,flash=r.flash_status,log=list(r.flash_log),ports=ports()))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=board,maintenance=r.maintenance))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
@@ -168,7 +167,6 @@ async def preview(req):
 async def maintenance(req):
     d=await req.json()
     if type(d.get("enabled")) is not bool: return web.Response(status=400)
-    if r.flash_task and not r.flash_task.done(): return web.Response(status=409)
     r.stop();r.test_until=0;r.maintenance=d["enabled"];r.generation+=1
     if r.control: await r.control.close()
     if r.config_ready():
@@ -176,7 +174,7 @@ async def maintenance(req):
         except RuntimeError: pass
     return web.json_response({"ok":True})
 async def test(req):
-    if not r.maintenance or not r.config_ready() or (r.flash_task and not r.flash_task.done()): return web.Response(status=409,text="Enter maintenance mode first")
+    if not r.maintenance or not r.config_ready(): return web.Response(status=409,text="Enter maintenance mode first")
     d=await req.json()
     try:
         l,rr,a,light=d["left"],d["right"],d["angle"],d["light"]
@@ -186,29 +184,8 @@ async def test(req):
     try: await r.apply()
     except RuntimeError as e: return web.Response(status=503,text=str(e))
     return web.json_response({"ok":True})
-def ports():
-    return sorted(set(glob.glob("/dev/ttyUSB*")+glob.glob("/dev/ttyACM*")+glob.glob("/dev/esp32")))
-async def flash_worker(port):
-    r.flash_status="flashing";r.flash_log.clear()
-    try:
-        proc=await asyncio.create_subprocess_exec("python","-m","esptool","--chip","esp32","--port",port,"--baud","115200","write_flash","0x1000","/firmware/bootloader.bin","0x8000","/firmware/partitions.bin","0xe000","/firmware/boot_app0.bin","0x10000","/firmware/firmware.bin",stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
-        async def read():
-            while True:
-                line=await proc.stdout.readline()
-                if not line: break
-                r.flash_log.append(line.decode(errors="replace").strip())
-            return await proc.wait()
-        try: code=await asyncio.wait_for(read(),180)
-        except asyncio.TimeoutError: proc.kill();await proc.wait();raise RuntimeError("Flash timed out")
-        r.flash_status="success" if code==0 else "failed"
-    except Exception as e: r.flash_log.append(str(e));r.flash_status="failed"
-async def flash(req):
-    if not r.maintenance or (r.flash_task and not r.flash_task.done()): return web.Response(status=409,text="Enter maintenance mode first")
-    d=await req.json();port=d.get("port")
-    if port not in ports(): return web.Response(status=400,text="Serial device unavailable")
-    r.stop();r.test_until=0
-    r.flash_task=asyncio.create_task(flash_worker(port))
-    return web.json_response({"ok":True})
+async def manifest(req):
+    return web.json_response({"name":"ESP32-CAM RoverD hardware pipe","version":os.getenv("FIRMWARE_VERSION","bundled"),"new_install_prompt_erase":False,"builds":[{"chipFamily":"ESP32","parts":[{"path":"merged.bin","offset":0}]}]},headers={"Cache-Control":"no-store"})
 async def firmware(req):
     name=req.match_info["name"]
     if name not in ("bootloader.bin","partitions.bin","boot_app0.bin","firmware.bin","merged.bin"): raise web.HTTPNotFound()
@@ -225,6 +202,6 @@ async def lifecycle(app):
         for t in tasks:t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
-app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.post("/flash",flash),web.get("/firmware/{name}",firmware)])
+app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
 app.cleanup_ctx.append(lifecycle)
 if __name__=="__main__": web.run_app(app,port=8080)

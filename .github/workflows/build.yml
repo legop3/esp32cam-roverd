@@ -44,6 +44,38 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: FIRMWARE_VERSION=${{ github.sha }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           tags: ghcr.io/legop3/esp32cam-roverd:latest,ghcr.io/legop3/esp32cam-roverd:${{ github.sha }}
+  pages:
+    needs: firmware
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: esp32cam-firmware
+          path: firmware
+      - run: |
+          cp firmware/merged.bin site/
+          python -c 'import json,os; print(json.dumps({"name":"ESP32-CAM RoverD hardware pipe","version":os.environ["GITHUB_SHA"],"new_install_prompt_erase":False,"builds":[{"chipFamily":"ESP32","parts":[{"path":"merged.bin","offset":0}]}]}))' > site/manifest.json
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: deploy

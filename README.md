@@ -31,8 +31,4 @@ CI builds firmware and publishes amd64/arm64 images to ghcr.io/legop3/esp32cam-r
 
 The Overview tab provides an encoder-derived preview and hardware diagnostics. Configuration covers networking, identity, wheel calibration, tilt and camera/encoder quality. Hardware test mode disconnects MRR and uses hold-to-run wheel buttons with a short timeout. Exit maintenance to resume normal operation.
 
-To flash a USB adapter attached to the Docker host, use:
-
-    ESP32_SERIAL_DEVICE=/dev/ttyUSB0 docker compose -f compose.yaml -f compose.flash.yaml up -d
-
-Open Firmware, enter maintenance, select /dev/esp32, put the board in bootloader mode and flash. The container includes matching firmware binaries; no local compiler is needed. Disconnect servo power during flashing. USB device permissions must permit the container to access the adapter. This is server-attached USB flashing, not Web Serial on the browser's local computer. The merged binary is also downloadable.
+Flash directly from the computer running Chrome/Chromium using the Firmware tab over HTTPS or localhost. Enter maintenance first and connect the local USB adapter. For plain HTTP LAN deployments use the public HTTPS installer at https://legop3.github.io/esp32cam-roverd/ (requires successful GitHub Pages deployment; select GitHub Actions as the Pages source if not already enabled). The public installer contains the latest main-branch firmware, while the dashboard installs the image bundled with its own container. No USB device mappings or privileged container access are needed. Disconnect servo power and enter the ESP32 bootloader as required. The installer uses ESP Web Tools from unpkg, requiring internet access. Firmware does not implement Improv Wi-Fi; use its setup AP.

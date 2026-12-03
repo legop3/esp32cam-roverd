@@ -5,6 +5,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bridge.py ui.html .
 COPY firmware /firmware
+ARG FIRMWARE_VERSION=bundled
+ENV FIRMWARE_VERSION=$FIRMWARE_VERSION
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080
 VOLUME /data

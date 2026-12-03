@@ -1,4 +1,0 @@
-services:
-  roverd:
-    devices:
-      - "${ESP32_SERIAL_DEVICE:-/dev/ttyUSB0}:/dev/esp32"
