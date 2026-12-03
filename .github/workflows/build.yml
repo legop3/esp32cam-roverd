@@ -43,7 +43,10 @@ jobs:
         run: |
           set -euo pipefail
           trap 'docker logs roverd-test || true; docker inspect --format="{{json .State}}" roverd-test || true; docker rm -f roverd-test || true' EXIT
-          docker run -d --name roverd-test -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 roverd-test
+          mkdir -p data
+          printf 'services:\n  roverd:\n    image: roverd-test\n    pull_policy: never\n    container_name: roverd-test\n' > /tmp/roverd-ci-compose.yaml
+          docker compose -f compose.yaml -f /tmp/roverd-ci-compose.yaml up -d
+          docker inspect --format='{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}}{{end}}{{end}}' roverd-test | grep -qx bind
           ready=0
           for attempt in $(seq 1 45); do
             if [ "$(docker inspect --format='{{.State.Running}}' roverd-test)" != true ]; then
@@ -57,6 +60,8 @@ jobs:
             sleep 1
           done
           test "$ready" = 1
+          test -s data/tls/cert.pem
+          test -s data/tls/key.pem
           curl -kfsS https://127.0.0.1:8443/ -o /tmp/roverd-ui.html
           grep -q 'Build &amp; flash' /tmp/roverd-ui.html
           curl -kfsS https://127.0.0.1:8443/assets/installer.js -o /tmp/installer.js
