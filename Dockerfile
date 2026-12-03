@@ -1,7 +1,8 @@
 FROM node:22-alpine AS webtools
 WORKDIR /build
-RUN npm install --no-audit --no-fund esp-web-tools@10 esbuild@0.25.0
-RUN ./node_modules/.bin/esbuild node_modules/esp-web-tools/dist/web/install-button.js --bundle --format=esm --target=es2022 --outfile=/out/install-button.js
+RUN npm install --no-audit --no-fund esptool-js@0.5.6 esbuild@0.25.0
+COPY installer.js .
+RUN ./node_modules/.bin/esbuild installer.js --bundle --format=esm --target=es2022 --outfile=/out/installer.js
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

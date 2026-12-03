@@ -11,9 +11,9 @@ DEFAULT=dict(board="",token="",host="",name="esp32cam",description="ESP32-CAM ro
 def validate(c):
     if set(c)!=set(DEFAULT): raise ValueError("Unexpected configuration fields")
     for k in ("board","host"):
-        if not isinstance(c[k],str) or not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}",c[k]): raise ValueError("Use a hostname or IPv4 address for "+k)
+        if not isinstance(c[k],str) or (c[k] and not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}",c[k])): raise ValueError("Use a hostname or IPv4 address for "+k)
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",c["name"]): raise ValueError("Invalid rover name")
-    if not isinstance(c["token"],str) or not 8<=len(c["token"])<=128: raise ValueError("Invalid board password")
+    if not isinstance(c["token"],str) or (c["token"] and not 8<=len(c["token"])<=128): raise ValueError("Invalid board password")
     if not isinstance(c["description"],str) or len(c["description"])>128: raise ValueError("Invalid description")
     for k,a,b in [("speed",1,500),("ln",1400,1600),("rn",1400,1600),("ls",50,400),("rs",50,400),("tmin",1000,1499),("tmax",1501,2000)]:
         if type(c[k]) is not int or not a<=c[k]<=b: raise ValueError("Invalid "+k)
@@ -239,6 +239,37 @@ async def test(req):
     try: await r.apply()
     except RuntimeError as e: return web.Response(status=503,text=str(e))
     return web.json_response({"ok":True})
+def config_partition(ssid,password,token,hostname):
+    if not isinstance(ssid,str) or not 1<=len(ssid.encode())<=32: raise ValueError("SSID must be 1–32 bytes")
+    if not isinstance(password,str) or len(password.encode())>63 or (password and len(password.encode())<8): raise ValueError("Wi-Fi password must be blank or 8–63 bytes")
+    if not re.fullmatch(r"[a-f0-9]{48}",token): raise ValueError("Invalid hardware token")
+    if not re.fullmatch(r"[a-z0-9-]{1,32}",hostname): raise ValueError("Invalid hostname")
+    payload=b"ROVERCFG1\\n"+json.dumps(dict(ssid=ssid,password=password,token=token,hostname=hostname),ensure_ascii=False,separators=(",",":")).encode()+b"\\0"
+    if len(payload)>1024: raise ValueError("Configuration too large")
+    return payload.ljust(4096,b"\\xff")
+
+async def prepare_flash(req):
+    if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
+    try:
+        d=await req.json()
+        token=secrets.token_hex(24)
+        hostname="esp32-rover-"+secrets.token_hex(4)
+        block=config_partition(d["ssid"],d["password"],token,hostname)
+        # Keep per-install secrets out of image layers, logs and shared firmware files.
+        return web.json_response(dict(config=base64.b64encode(block).decode(),token=token,hostname=hostname),headers={"Cache-Control":"no-store"})
+    except (ValueError,KeyError,TypeError) as e: return web.Response(status=400,text=str(e))
+
+async def enroll_flash(req):
+    if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
+    try:
+        d=await req.json()
+        token=d["token"];hostname=d["hostname"];board=d["board"]
+        if not re.fullmatch(r"[a-f0-9]{48}",token) or not re.fullmatch(r"esp32-rover-[a-f0-9]{8}",hostname): raise ValueError("Invalid enrollment")
+        if board!=hostname+".local": board=str(ipaddress.IPv4Address(board))
+        await change_config(dict(r.c,board=board,token=token))
+    except (ValueError,TypeError,KeyError,OSError) as e: return web.Response(status=400,text=str(e))
+    return web.json_response({"ok":True})
+
 async def manifest(req):
     return web.json_response({"name":"ESP32-CAM RoverD hardware pipe","version":os.getenv("FIRMWARE_VERSION","bundled"),"new_install_prompt_erase":False,"builds":[{"chipFamily":"ESP32","parts":[{"path":"merged.bin","offset":0}]}]},headers={"Cache-Control":"no-store"})
 async def firmware(req):
@@ -289,7 +320,7 @@ async def lifecycle(app):
         for t in tasks:t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
-app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/health",health),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
+app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.post("/prepare-flash",prepare_flash),web.post("/enroll-flash",enroll_flash),web.get("/health",health),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
 app.router.add_static("/assets/", "/app/assets") if Path("/app/assets").is_dir() else None
 app.cleanup_ctx.append(lifecycle)
 def tls_context():

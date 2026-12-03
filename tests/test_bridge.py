@@ -20,3 +20,11 @@ class Tests(unittest.TestCase):
         r=bridge.Rover();self.assertIsNone(r.state()["state"]["battery"]["percent"])
     def test_save(self):
         c=self.config();bridge.save(c);self.assertEqual(bridge.load(),c);bridge.PATH.unlink()
+
+    def test_config_partition(self):
+        import json
+        data=bridge.config_partition("Test WiFi","password123","a"*48,"esp32-rover-test")
+        self.assertEqual(len(data),4096)
+        self.assertTrue(data.startswith(b"ROVERCFG1\\n"))
+        self.assertEqual(json.loads(data[10:].split(b"\\0",1)[0])["ssid"],"Test WiFi")
+        with self.assertRaises(ValueError):bridge.config_partition("x"*33,"password123","a"*48,"test")
