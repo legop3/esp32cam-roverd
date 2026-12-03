@@ -47,7 +47,7 @@ class Rover:
     async def apply(self):
         async with self.io:
             pipe=self.pipe
-            if not pipe or pipe.closed:
+            if pipe is None or pipe.closed:
                 self.board_ok=False;self.stop();raise RuntimeError("Hardware pipe unavailable")
             try:
                 self.pipe_ack=asyncio.get_running_loop().create_future()
@@ -129,11 +129,11 @@ class Rover:
         if not self.c["video"]: return "disabled by configuration"
         if not self.c["token"]: return "waiting for board pairing"
         if self.updating: return "applying configuration"
-        if not self.pipe: return "waiting for ESP32 control"
+        if self.pipe is None or self.pipe.closed: return "waiting for ESP32 control"
         if self.pipe_status.get("camera") is False: return "camera initialization failed: "+str(self.pipe_status.get("cameraError","unknown error"))
         if self.pipe_status.get("videoTask") is False: return "ESP32 video task failed to start"
         if self.pipe_status.get("videoEnabled") is False: return "waiting for ESP32 to enable video"
-        if not self.video_pipe: return "waiting for ESP32 video socket"
+        if self.video_pipe is None or self.video_pipe.closed: return "waiting for ESP32 video socket"
         return None
     async def video(self):
         while True:
@@ -158,7 +158,7 @@ class Rover:
                 self.video_status="waiting for frames"
                 started=time.monotonic()
                 try:
-                    while proc.returncode is None and g==self.generation and not self.updating and self.video_pipe:
+                    while proc.returncode is None and g==self.generation and not self.updating and self.video_pipe is not None and not self.video_pipe.closed:
                         p=Path("/tmp/preview.jpg")
                         fresh=p.exists() and time.time()-p.stat().st_mtime<5
                         self.video_status=("preview only" if self.maintenance or not c["host"] else "encoding") if fresh else "waiting for frames"
@@ -199,13 +199,13 @@ async def change_config(c, close_manager=True):
         try:
             if r.control: await r.control.close()
             if close_manager and r.manager: await r.manager.close()
-            if r.pipe:
+            if r.pipe is not None:
                 try: await r.apply()
                 except RuntimeError: pass
             save(c);old_token=r.c["token"];r.c=c;r.angle=c["tiltHome"];r.board_ok=False
             if old_token!=c["token"]:
-                if r.pipe: await r.pipe.close()
-                if r.video_pipe: await r.video_pipe.close()
+                if r.pipe is not None: await r.pipe.close()
+                if r.video_pipe is not None: await r.video_pipe.close()
             r.log("Configuration saved")
         finally: r.updating=False
 async def configure(req):
@@ -224,14 +224,14 @@ async def reset(req):
             if r.config_ready():
                 try: await r.apply()
                 except RuntimeError: pass
-            if r.pipe: await r.pipe.close()
-            if r.video_pipe: await r.video_pipe.close()
+            if r.pipe is not None: await r.pipe.close()
+            if r.video_pipe is not None: await r.video_pipe.close()
             PATH.unlink(missing_ok=True);r.c=DEFAULT.copy();r.angle=0;r.light=False;r.board_ok=False
             r.log("Container settings reset")
         finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=bool(r.video_pipe),framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status,boardLastSeenSeconds=round(time.monotonic()-r.board_last_seen,2) if r.board_last_seen is not None else None,boardEvents=list(r.board_events),maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=r.video_pipe is not None and not r.video_pipe.closed,framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status,boardLastSeenSeconds=round(time.monotonic()-r.board_last_seen,2) if r.board_last_seen is not None else None,boardEvents=list(r.board_events),maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
@@ -243,13 +243,13 @@ async def maintenance(req):
     if type(d.get("enabled")) is not bool: return web.Response(status=400)
     r.stop();r.test_until=0;r.maintenance=d["enabled"];r.generation+=1
     if r.control: await r.control.close()
-    if r.pipe:
+    if r.pipe is not None:
         try: await r.apply()
         except RuntimeError: pass
     return web.json_response({"ok":True})
 async def test(req):
     if not r.maintenance: return web.Response(status=409,text="Enter maintenance mode first")
-    if not r.pipe or r.updating: return web.Response(status=503,text="ESP32 hardware connection unavailable")
+    if r.pipe is None or r.pipe.closed or r.updating: return web.Response(status=503,text="ESP32 hardware connection unavailable")
     d=await req.json()
     try:
         l,rr,a,light=d["left"],d["right"],d["angle"],d["light"]
@@ -302,8 +302,8 @@ async def enroll_flash(req):
         token=d["token"];hostname=d["hostname"]
         if not re.fullmatch(r"[a-f0-9]{48}",token) or not re.fullmatch(r"esp32-rover-[a-f0-9]{8}",hostname): raise ValueError("Invalid enrollment")
         await change_config(dict(r.c,board="",token=token))
-        if r.pipe: await r.pipe.close()
-        if r.video_pipe: await r.video_pipe.close()
+        if r.pipe is not None: await r.pipe.close()
+        if r.video_pipe is not None: await r.video_pipe.close()
     except (ValueError,TypeError,KeyError,OSError) as e: return web.Response(status=400,text=str(e))
     return web.json_response({"ok":True})
 
@@ -315,7 +315,7 @@ async def pipe_control(req):
     ws=web.WebSocketResponse(heartbeat=5,max_msg_size=4096)
     await ws.prepare(req)
     old=r.pipe;r.stop();r.board_ok=False;r.pipe=ws
-    if old: await old.close()
+    if old is not None: await old.close()
     r.log("ESP32 control pipe connected")
     try:
         async for msg in ws:
@@ -350,7 +350,7 @@ async def pipe_video(req):
     await ws.prepare(req)
     old=r.video_pipe;r.video_pipe=ws;r.frame=None
     r.log("ESP32 video pipe connected")
-    if old: await old.close()
+    if old is not None: await old.close()
     try:
         async for msg in ws:
             if r.video_pipe is not ws: break
@@ -366,7 +366,7 @@ async def internal_mjpeg(req):
     await resp.prepare(req)
     seq=-1
     try:
-        while r.video_pipe:
+        while r.video_pipe is not None and not r.video_pipe.closed:
             if seq==r.frame_seq or r.frame is None:
                 r.frame_event.clear()
                 await asyncio.wait_for(r.frame_event.wait(),5)
@@ -420,7 +420,7 @@ async def lifecycle(app):
         tasks=[asyncio.create_task(f()) for f in (r.heartbeat,r.mrr,r.video,management_loop)]
         yield
         r.connected=False;r.stop()
-        if r.pipe:
+        if r.pipe is not None:
             try: await r.apply()
             except RuntimeError: pass
         for t in tasks:t.cancel()
