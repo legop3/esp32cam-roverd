@@ -125,10 +125,21 @@ class Rover:
                     try: await self.apply()
                     except RuntimeError: pass
             await asyncio.sleep(2)
+    def video_wait_reason(self):
+        if not self.c["video"]: return "disabled by configuration"
+        if not self.c["token"]: return "waiting for board pairing"
+        if self.updating: return "applying configuration"
+        if not self.pipe: return "waiting for ESP32 control"
+        if self.pipe_status.get("camera") is False: return "camera initialization failed: "+str(self.pipe_status.get("cameraError","unknown error"))
+        if self.pipe_status.get("videoTask") is False: return "ESP32 video task failed to start"
+        if self.pipe_status.get("videoEnabled") is False: return "waiting for ESP32 to enable video"
+        if not self.video_pipe: return "waiting for ESP32 video socket"
+        return None
     async def video(self):
         while True:
-            if not self.c["token"] or not self.c["video"] or self.updating or not self.video_pipe:
-                self.video_status="disabled";await asyncio.sleep(1);continue
+            reason=self.video_wait_reason()
+            if reason:
+                self.video_status=reason;await asyncio.sleep(1);continue
             c=self.c.copy();g=self.generation
             proc=None
             try:
@@ -150,7 +161,7 @@ class Rover:
                     while proc.returncode is None and g==self.generation and not self.updating and self.video_pipe:
                         p=Path("/tmp/preview.jpg")
                         fresh=p.exists() and time.time()-p.stat().st_mtime<5
-                        self.video_status=("preview only" if self.maintenance else "encoding") if fresh else "waiting for frames"
+                        self.video_status=("preview only" if self.maintenance or not c["host"] else "encoding") if fresh else "waiting for frames"
                         if not fresh and time.monotonic()-started>15: raise RuntimeError("No fresh camera frames")
                         await asyncio.sleep(.5)
                 finally:
@@ -220,7 +231,7 @@ async def reset(req):
         finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=r.pipe_status if r.pipe else {},maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=bool(r.video_pipe),framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status if r.pipe else {},maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")

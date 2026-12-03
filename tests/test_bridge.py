@@ -28,3 +28,18 @@ class Tests(unittest.TestCase):
         self.assertTrue(data.startswith(b"ROVERCFG1\n"))
         self.assertEqual(json.loads(data[10:].split(b"\0",1)[0])["ssid"],"Test WiFi")
         with self.assertRaises(ValueError):bridge.config_partition("x"*33,"password123","a"*48,"test","192.168.1.10",8080)
+
+    def test_video_wait_reason(self):
+        r=bridge.Rover();r.c=self.config()
+        self.assertEqual(r.video_wait_reason(),"waiting for ESP32 control")
+        r.pipe=object()
+        r.pipe_status={"camera":False,"cameraError":"ESP_ERR_NOT_FOUND"}
+        self.assertIn("ESP_ERR_NOT_FOUND",r.video_wait_reason())
+        r.pipe_status={"camera":True,"videoTask":False}
+        self.assertIn("task failed",r.video_wait_reason())
+        r.pipe_status={"camera":True,"videoTask":True,"videoEnabled":True}
+        self.assertEqual(r.video_wait_reason(),"waiting for ESP32 video socket")
+        r.video_pipe=object()
+        self.assertIsNone(r.video_wait_reason())
+        r.c["video"]=False
+        self.assertEqual(r.video_wait_reason(),"disabled by configuration")
