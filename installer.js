@@ -14,7 +14,7 @@ async function enroll(){
 $("enrollRetry").onclick=async()=>{try{await enroll()}catch(e){log(e.message)}};
 $("flashSetup").onclick=async()=>{
   if(!$("wifiSSID").value){$("installStage").textContent="Enter Wi-Fi network name";return}
-  const button=$("flashSetup");button.disabled=true;$("installLog").textContent="";let transport=null;
+  const button=$("flashSetup");button.disabled=true;$("downloadFlash").disabled=true;$("installLog").textContent="";let transport=null;
   try{
     // User gesture must precede asynchronous firmware preparation.
     const port=await navigator.serial.requestPort();
@@ -33,5 +33,20 @@ $("flashSetup").onclick=async()=>{
     pending={token:prepared.token,hostname:prepared.hostname};$("enrollRetry").hidden=false;
     await enroll();
   }catch(e){$("installStage").textContent="Error: "+e.message;log(e.message)}
-  finally{if(transport)await transport.disconnect().catch(()=>{});button.disabled=false}
+  finally{if(transport)await transport.disconnect().catch(()=>{});button.disabled=false;$("downloadFlash").disabled=false}
+};
+$("downloadFlash").onclick=async()=>{
+  if(!$("wifiSSID").value){$("installStage").textContent="Enter Wi-Fi network name";return}
+  if(!confirm("Generate a personalized image and replace the saved board pairing? The old board will stop connecting until reflashed."))return;
+  $("downloadFlash").disabled=true;$("flashSetup").disabled=true;
+  try{
+    $("installStage").textContent="Preparing personalized firmware…";
+    const res=await fetch("/download-flash",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ssid:$("wifiSSID").value,password:$("wifiPassword").value,server:$("containerAddress").value.trim(),port:Number($("containerPort").value)})});
+    if(!res.ok)throw Error(await res.text());
+    const blob=await res.blob(),url=URL.createObjectURL(blob),a=document.createElement("a");
+    a.href=url;a.download="esp32cam-roverd.bin";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    $("cliFlash").hidden=false;$("installStage").textContent="Firmware ready; pairing saved. Flash the downloaded file with esptool, then reset the ESP32.";
+    $("wifiPassword").value="";pending=null;$("enrollRetry").hidden=true;window.dispatchEvent(new Event("roverd-enrolled"));
+  }catch(e){$("installStage").textContent="Error: "+e.message;log(e.message)}
+  finally{$("downloadFlash").disabled=false;$("flashSetup").disabled=false}
 };

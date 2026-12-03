@@ -268,6 +268,20 @@ async def prepare_flash(req):
         return web.json_response(dict(config=base64.b64encode(block).decode(),token=token,hostname=hostname),headers={"Cache-Control":"no-store"})
     except (ValueError,KeyError,TypeError) as e: return web.Response(status=400,text=str(e))
 
+async def download_flash(req):
+    if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
+    try:
+        d=await req.json()
+        token=secrets.token_hex(24)
+        hostname="esp32-rover-"+secrets.token_hex(4)
+        block=config_partition(d["ssid"],d["password"],token,hostname,d["server"],d["port"])
+        image=Path("/firmware/merged.bin").read_bytes()
+        if len(image)>0x310000: raise ValueError("Firmware overlaps configuration partition")
+        image=image.ljust(0x310000,b"\xff")+block
+        await change_config(dict(r.c,board="",token=token))
+        return web.Response(body=image,content_type="application/octet-stream",headers={"Content-Disposition":"attachment; filename=esp32cam-roverd.bin","Cache-Control":"no-store"})
+    except (ValueError,KeyError,TypeError,OSError) as e: return web.Response(status=400,text=str(e))
+
 async def enroll_flash(req):
     if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
     try:
@@ -385,7 +399,7 @@ async def lifecycle(app):
         for t in tasks:t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
-app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.post("/prepare-flash",prepare_flash),web.post("/enroll-flash",enroll_flash),web.get("/health",health),web.get("/pipe/control",pipe_control),web.get("/pipe/video",pipe_video),web.get("/internal/mjpeg",internal_mjpeg),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
+app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.post("/prepare-flash",prepare_flash),web.post("/enroll-flash",enroll_flash),web.post("/download-flash",download_flash),web.get("/health",health),web.get("/pipe/control",pipe_control),web.get("/pipe/video",pipe_video),web.get("/internal/mjpeg",internal_mjpeg),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
 app.router.add_static("/assets/", "/app/assets") if Path("/app/assets").is_dir() else None
 app.cleanup_ctx.append(lifecycle)
 def tls_context():
