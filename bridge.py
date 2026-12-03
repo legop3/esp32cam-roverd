@@ -33,7 +33,7 @@ def load():
 
 class Rover:
     def __init__(self):
-        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.pipe=None;self.pipe_ack=None;self.pipe_status={};self.frame=None;self.frame_seq=0;self.frame_event=asyncio.Event();self.frame_time=0;self.video_pipe=None;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
+        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.pipe=None;self.pipe_ack=None;self.pipe_status={};self.board_events=deque(maxlen=200);self.board_event_keys=set();self.board_last_seen=None;self.frame=None;self.frame_seq=0;self.frame_event=asyncio.Event();self.frame_time=0;self.video_pipe=None;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
     def log(self,message):
         self.events.append({"time":time.time(),"message":str(message)[:500]})
         LOG.info("%s",message)
@@ -231,7 +231,7 @@ async def reset(req):
         finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=bool(r.video_pipe),framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status if r.pipe else {},maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=bool(r.video_pipe),framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status,boardLastSeenSeconds=round(time.monotonic()-r.board_last_seen,2) if r.board_last_seen is not None else None,boardEvents=list(r.board_events),maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
@@ -314,7 +314,7 @@ async def pipe_control(req):
     if not pipe_auth(req): return web.Response(status=401)
     ws=web.WebSocketResponse(heartbeat=5,max_msg_size=4096)
     await ws.prepare(req)
-    old=r.pipe;r.stop();r.board_ok=False;r.pipe=ws;r.pipe_status={}
+    old=r.pipe;r.stop();r.board_ok=False;r.pipe=ws
     if old: await old.close()
     r.log("ESP32 control pipe connected")
     try:
@@ -325,13 +325,22 @@ async def pipe_control(req):
             try: d=json.loads(msg.data)
             except ValueError: continue
             if not isinstance(d,dict) or r.pipe is not ws: continue
-            if d.get("type")=="status" and d.get("protocol")==2: r.pipe_status=d
+            if d.get("type")=="status" and d.get("protocol")==2:
+                r.pipe_status=d;r.board_last_seen=time.monotonic()
+            elif d.get("type")=="diagnostic" and type(d.get("bootId")) is int and type(d.get("seq")) is int and type(d.get("uptimeMs")) is int and isinstance(d.get("message"),str):
+                key=(d["bootId"],d["seq"])
+                if key not in r.board_event_keys:
+                    if len(r.board_events)==r.board_events.maxlen:
+                        oldest=r.board_events[0];r.board_event_keys.discard((oldest["bootId"],oldest["seq"]))
+                    r.board_events.append(dict(bootId=key[0],seq=key[1],uptimeMs=d["uptimeMs"],message=d["message"][:128],time=time.time()))
+                    r.board_event_keys.add(key)
+                    LOG.info("ESP32 [%s/%s] %s",key[0],key[1],d["message"][:128])
             elif d.get("type")=="ack" and d.get("id")==getattr(r,"pipe_ack_id",None) and r.pipe_ack and not r.pipe_ack.done():
                 if d.get("ok") is True: r.pipe_ack.set_result(True)
                 else: r.pipe_ack.set_exception(RuntimeError("Board rejected output"))
     finally:
         if r.pipe is ws:
-            r.pipe=None;r.board_ok=False;r.stop();r.pipe_status={}
+            r.pipe=None;r.board_ok=False;r.stop()
             if r.pipe_ack and not r.pipe_ack.done(): r.pipe_ack.set_exception(RuntimeError("Disconnected"))
             r.log(f"ESP32 control pipe disconnected (close={ws.close_code}, error={ws.exception()})")
     return ws
