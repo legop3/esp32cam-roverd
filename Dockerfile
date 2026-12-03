@@ -3,7 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bridge.py .
+COPY bridge.py ui.html .
+COPY firmware /firmware
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080
 VOLUME /data

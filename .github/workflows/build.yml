@@ -10,17 +10,28 @@ jobs:
           python-version: '3.11'
       - run: pip install platformio==6.1.18
       - run: pio run
+      - run: |
+          mkdir firmware
+          cp .pio/build/esp32cam/{bootloader,partitions,firmware}.bin firmware/
+          cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin firmware/
+          pip install esptool==4.8.1
+          python -m esptool --chip esp32 merge_bin -o firmware/merged.bin --flash_mode dio --flash_size 4MB 0x1000 firmware/bootloader.bin 0x8000 firmware/partitions.bin 0xe000 firmware/boot_app0.bin 0x10000 firmware/firmware.bin
       - uses: actions/upload-artifact@v4
         with:
           name: esp32cam-firmware
-          path: .pio/build/esp32cam/*.bin
+          path: firmware/
   container:
+    needs: firmware
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: esp32cam-firmware
+          path: firmware
       - run: python3 -m py_compile bridge.py
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3

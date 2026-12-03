@@ -26,3 +26,13 @@ Open http://CONTAINER_HOST:8080 as admin with ADMIN_PASSWORD. Configure board IP
 The board accepts authenticated complete PWM snapshots at /output and serves MJPEG on :81/stream. Container repeats outputs every 150 ms; hardware stops wheels if no accepted snapshot for 750 ms. MRR disconnect stops wheels. Commands persist until replaced while the connection remains alive. Wheel speed is nominal, not measured. The pipe boots at 1500 us neutral until calibrated by the container. Use servos whose physical neutral is near 1500 us. HTTP and MRR are unencrypted; video is unauthenticated. Isolate on trusted rover LAN. No audio, battery, docking or OI hardware.
 
 CI builds firmware and publishes amd64/arm64 images to ghcr.io/legop3/esp32cam-roverd:latest. Package visibility may need to be set public in GitHub. Hardware tests and MRR integration tests remain required. 
+
+## Web interface and firmware
+
+The Overview tab provides an encoder-derived preview and hardware diagnostics. Configuration covers networking, identity, wheel calibration, tilt and camera/encoder quality. Hardware test mode disconnects MRR and uses hold-to-run wheel buttons with a short timeout. Exit maintenance to resume normal operation.
+
+To flash a USB adapter attached to the Docker host, use:
+
+    ESP32_SERIAL_DEVICE=/dev/ttyUSB0 docker compose -f compose.yaml -f compose.flash.yaml up -d
+
+Open Firmware, enter maintenance, select /dev/esp32, put the board in bootloader mode and flash. The container includes matching firmware binaries; no local compiler is needed. Disconnect servo power during flashing. USB device permissions must permit the container to access the adapter. This is server-attached USB flashing, not Web Serial on the browser's local computer. The merged binary is also downloadable.
