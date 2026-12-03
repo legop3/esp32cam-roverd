@@ -54,11 +54,12 @@ class Rover:
                 ident=secrets.token_hex(8)
                 self.pipe_ack_id=ident
                 await pipe.send_json(dict(type="output",id=ident,**self.output(),camera={k:self.c[k] for k in ("resolution","quality","mirror","flip","exposureAuto","exposure")},video=self.c["video"]))
-                await asyncio.wait_for(self.pipe_ack,.5)
+                await asyncio.wait_for(self.pipe_ack,1.0)
                 self.board_ok=True
             except Exception as exc:
                 self.board_ok=False;self.stop()
-                if not pipe.closed: await pipe.close()
+                self.log("Hardware output failed: "+type(exc).__name__+": "+str(exc))
+                if not pipe.closed: await pipe.close(code=1011,message=b"Output acknowledgement failed")
                 raise RuntimeError("Hardware pipe unavailable") from exc
             finally: self.pipe_ack=None
     def state(self):
@@ -236,7 +237,8 @@ async def maintenance(req):
         except RuntimeError: pass
     return web.json_response({"ok":True})
 async def test(req):
-    if not r.maintenance or not r.pipe or r.updating: return web.Response(status=409,text="Enter maintenance mode first")
+    if not r.maintenance: return web.Response(status=409,text="Enter maintenance mode first")
+    if not r.pipe or r.updating: return web.Response(status=503,text="ESP32 hardware connection unavailable")
     d=await req.json()
     try:
         l,rr,a,light=d["left"],d["right"],d["angle"],d["light"]
@@ -306,6 +308,8 @@ async def pipe_control(req):
     r.log("ESP32 control pipe connected")
     try:
         async for msg in ws:
+            if msg.type==WSMsgType.ERROR:
+                r.log("ESP32 WebSocket error: "+str(ws.exception() or msg.data));break
             if msg.type!=WSMsgType.TEXT: continue
             try: d=json.loads(msg.data)
             except ValueError: continue
@@ -318,13 +322,14 @@ async def pipe_control(req):
         if r.pipe is ws:
             r.pipe=None;r.board_ok=False;r.stop();r.pipe_status={}
             if r.pipe_ack and not r.pipe_ack.done(): r.pipe_ack.set_exception(RuntimeError("Disconnected"))
-            r.log("ESP32 control pipe disconnected")
+            r.log(f"ESP32 control pipe disconnected (close={ws.close_code}, error={ws.exception()})")
     return ws
 async def pipe_video(req):
     if not pipe_auth(req): return web.Response(status=401)
     ws=web.WebSocketResponse(heartbeat=10,max_msg_size=524288)
     await ws.prepare(req)
     old=r.video_pipe;r.video_pipe=ws;r.frame=None
+    r.log("ESP32 video pipe connected")
     if old: await old.close()
     try:
         async for msg in ws:
@@ -332,7 +337,9 @@ async def pipe_video(req):
             if msg.type==WSMsgType.BINARY and msg.data.startswith(b"\xff\xd8") and msg.data.endswith(b"\xff\xd9"):
                 r.frame=msg.data;r.frame_seq+=1;r.frame_time=time.monotonic();r.frame_event.set()
     finally:
-        if r.video_pipe is ws: r.video_pipe=None;r.frame=None;r.frame_event.set()
+        if r.video_pipe is ws:
+            r.video_pipe=None;r.frame=None;r.frame_event.set()
+            r.log(f"ESP32 video pipe disconnected (close={ws.close_code}, error={ws.exception()})")
     return ws
 async def internal_mjpeg(req):
     resp=web.StreamResponse(headers={"Content-Type":"multipart/x-mixed-replace; boundary=frame"})

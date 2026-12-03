@@ -45,8 +45,8 @@ void status(){
  JsonDocument d;d["type"]="status";d["protocol"]=2;d["camera"]=cam;d["hostname"]=boardHostname;d["ip"]=WiFi.localIP().toString();d["rssi"]=WiFi.RSSI();d["heap"]=ESP.getFreeHeap();d["uptimeMs"]=millis();String out;serializeJson(d,out);control.sendTXT(out);
 }
 void controlEvent(WStype_t type,uint8_t* data,size_t len){
- if(type==WStype_CONNECTED){safeStop();controlReady=true;status();return;}
- if(type==WStype_DISCONNECTED||type==WStype_ERROR){controlReady=false;videoEnabled=false;safeStop();return;}
+ if(type==WStype_CONNECTED){Serial.println("Control connected");safeStop();controlReady=true;status();return;}
+ if(type==WStype_DISCONNECTED||type==WStype_ERROR){Serial.printf("Control event %d (WiFi=%d, uptime=%lu ms)\n",type,WiFi.status(),millis());controlReady=false;videoEnabled=false;safeStop();return;}
  if(type!=WStype_TEXT||len>2048)return;
  JsonDocument d;if(deserializeJson(d,data,len)||strcmp(d["type"]|"","output")||!d["id"].is<const char*>())return;
  bool ok=d["light"].is<bool>()&&d["video"].is<bool>();
@@ -57,7 +57,7 @@ void controlEvent(WStype_t type,uint8_t* data,size_t len){
  if(ok)cameraSettings(d["camera"]);
 }
 void videoTask(void*){
- video.begin(server.c_str(),serverPort,"/pipe/video");video.setExtraHeaders(authHeader.c_str());video.setReconnectInterval(2000);video.enableHeartbeat(10000,3000,2);
+ video.begin(server.c_str(),serverPort,"/pipe/video","");video.setAuthorization(authHeader.c_str());video.setReconnectInterval(2000);video.enableHeartbeat(10000,3000,2);
  for(;;){
    if(WiFi.status()==WL_CONNECTED&&videoEnabled&&cam){
      video.loop();
@@ -77,8 +77,8 @@ esp_timer_create_args_t a={};a.callback=watchdog;a.name="deadman";esp_timer_hand
  WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);WiFi.setSleep(false);
  if(!provisioned){Serial.println("Invalid personalized configuration; reflash from container UI");return;}
  WiFi.setHostname(boardHostname.c_str());WiFi.begin(ssid.c_str(),key.c_str());camera();
- authHeader="Authorization: Bearer "+token+"\r\n";
- control.begin(server.c_str(),serverPort,"/pipe/control");control.setExtraHeaders(authHeader.c_str());control.onEvent(controlEvent);control.setReconnectInterval(1000);control.enableHeartbeat(5000,2000,2);
+ authHeader="Bearer "+token;
+ control.begin(server.c_str(),serverPort,"/pipe/control","");control.setAuthorization(authHeader.c_str());control.onEvent(controlEvent);control.setReconnectInterval(1000);control.enableHeartbeat(5000,2000,2);
  xTaskCreatePinnedToCore(videoTask,"video",8192,nullptr,1,nullptr,0);
 }
 void loop(){static uint32_t lastStatus=0;
