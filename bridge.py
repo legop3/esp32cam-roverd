@@ -6,8 +6,8 @@ from aiohttp import web, ClientSession, ClientTimeout, BasicAuth, WSMsgType
 
 logging.basicConfig(level=logging.INFO)
 LOG=logging.getLogger("roverd")
-PATH=Path("/data/config.json")
-DEFAULT=dict(board="",token="",host="",name="esp32cam",description="ESP32-CAM rover",private=False,speed=200,ln=1500,rn=1500,ls=400,rs=400,li=False,ri=True,tmin=1000,tmax=2000,ti=False,video=True,resolution="VGA",quality=12,fps=15,crf=23,tiltHome=0)
+PATH=Path(os.environ.get("CONFIG_PATH","/data/config.json"))
+DEFAULT=dict(board="",token="",host="",name="esp32cam",description="ESP32-CAM rover",private=False,speed=200,ln=1500,rn=1500,ls=400,rs=400,li=False,ri=True,tmin=1000,tmax=2000,ti=False,video=True,resolution="VGA",quality=12,fps=15,crf=23,tiltHome=0,mirror=False,flip=False,exposureAuto=True,exposure=300,bitrate=0)
 def validate(c):
     if set(c)!=set(DEFAULT): raise ValueError("Unexpected configuration fields")
     for k in ("board","host"):
@@ -18,9 +18,9 @@ def validate(c):
     for k,a,b in [("speed",1,500),("ln",1400,1600),("rn",1400,1600),("ls",50,400),("rs",50,400),("tmin",1000,1499),("tmax",1501,2000)]:
         if type(c[k]) is not int or not a<=c[k]<=b: raise ValueError("Invalid "+k)
     if c["resolution"] not in ("QVGA","VGA","SVGA","XGA"): raise ValueError("Invalid resolution")
-    for k,a,b in [("quality",10,40),("fps",5,25),("crf",15,35),("tiltHome",-45,45)]:
+    for k,a,b in [("quality",10,40),("fps",5,25),("crf",15,35),("tiltHome",-45,45),("exposure",0,1200),("bitrate",0,8000)]:
         if type(c[k]) is not int or not a<=c[k]<=b: raise ValueError("Invalid "+k)
-    for k in ("private","li","ri","ti","video"):
+    for k in ("private","li","ri","ti","video","mirror","flip","exposureAuto"):
         if type(c[k]) is not bool: raise ValueError("Invalid "+k)
     return c
 def save(c):
@@ -33,7 +33,10 @@ def load():
 
 class Rover:
     def __init__(self):
-        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.angle=self.c["tiltHome"]
+        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
+    def log(self,message):
+        self.events.append({"time":time.time(),"message":str(message)[:500]})
+        LOG.info("%s",message)
     def stop(self): self.left=self.right=0
     def config_ready(self): return bool(self.c["board"] and self.c["host"] and self.c["token"])
     def output(self):
@@ -46,16 +49,20 @@ class Rover:
             c=self.c
             try:
                 async with self.session.post("http://"+c["board"]+"/output",json=self.output(),auth=BasicAuth("admin",c["token"])) as resp:
-                    resp.raise_for_status(); self.board_ok=True
+                    resp.raise_for_status()
+                    if not self.board_ok: self.log("Hardware connected")
+                    self.board_ok=True
             except (Exception) as exc:
+                if self.board_ok: self.log("Hardware connection lost")
                 self.board_ok=False;self.stop();raise RuntimeError("Hardware pipe unavailable") from exc
     def state(self):
         return dict(type="roverState",state=dict(drivingMode=self.board_ok,dockAssist=None,docking=None,docked=None,battery=dict.fromkeys(("percent","charging","low","critical","needsCharge")),headlightOn=self.light if self.board_ok else None,laserOn=None))
     def hello(self):
         c=self.c
-        return dict(type="hello",name=c["name"],description=c["description"],maxWheelSpeed=c["speed"],private=dict(enabled=c["private"]),cameraServo=dict(enabled=True,minAngle=-45,maxAngle=45,homeAngle=0,nudgeDegrees=5,allowRawPulse=False,minPulseUs=c["tmin"],maxPulseUs=c["tmax"],invert=c["ti"]),headlight=dict(enabled=True,initialOn=False),media=dict(rtspPort=8554,video=dict(enabled=c["video"],profile="jpeg-relay",publishUrl=f'rtsp://{c["host"]}:8554/{c["name"]}',"-an","-vf","fps=2,scale=480:-2","-c:v","mjpeg","-q:v","5","-f","image2","-update","1","-atomic_writing","1","/tmp/preview.jpg"),audioCapture=dict(enabled=False),audioPlayback=dict(enabled=False)))
+        return dict(type="hello",name=c["name"],description=c["description"],maxWheelSpeed=c["speed"],private=dict(enabled=c["private"]),cameraServo=dict(enabled=True,minAngle=-45,maxAngle=45,homeAngle=c["tiltHome"],nudgeDegrees=5,allowRawPulse=False,minPulseUs=c["tmin"],maxPulseUs=c["tmax"],invert=c["ti"]),headlight=dict(enabled=True,initialOn=False),media=dict(rtspPort=8554,video=dict(enabled=c["video"],profile="jpeg-relay",publishUrl=f'rtsp://{c["host"]}:8554/{c["name"]}'),audioCapture=dict(enabled=False),audioPlayback=dict(enabled=False)))
     async def command(self,d):
         if not isinstance(d,dict) or not isinstance(d.get("id"),str): return
+        if self.maintenance or self.updating or not self.connected: return
         ack=dict(type="ack",id=d["id"],status="ok")
         try:
             t=d.get("type")
@@ -81,7 +88,7 @@ class Rover:
     async def heartbeat(self):
         last=None
         while True:
-            if self.config_ready():
+            if self.config_ready() and not self.updating:
                 if not self.connected and time.monotonic()>self.test_until: self.stop()
                 try: await self.apply()
                 except RuntimeError: pass
@@ -93,17 +100,19 @@ class Rover:
             await asyncio.sleep(.15)
     async def mrr(self):
         while True:
-            if self.config_ready() and not self.maintenance:
+            if self.config_ready() and not self.maintenance and not self.updating:
                 try:
+                    generation=self.generation
                     async with self.session.ws_connect("ws://"+self.c["host"]+":65037/rover",heartbeat=10,max_msg_size=65536,timeout=3) as ws:
-                        self.control=ws;self.stop();self.connected=True
+                        if generation!=self.generation or self.maintenance or self.updating: continue
+                        self.control=ws;self.stop();self.connected=True;self.log("MRR control connected")
                         await ws.send_json(self.hello());await ws.send_json(self.state())
                         async for msg in ws:
                             if msg.type==WSMsgType.TEXT:
                                 try: d=json.loads(msg.data)
                                 except ValueError: continue
                                 await self.command(d)
-                except Exception as e: LOG.warning("MRR disconnected: %s",e)
+                except Exception as e: self.log("MRR control disconnected: "+str(e))
                 finally:
                     self.connected=False;self.control=None;self.stop()
                     try: await self.apply()
@@ -111,19 +120,41 @@ class Rover:
             await asyncio.sleep(2)
     async def video(self):
         while True:
-            if not self.config_ready() or not self.c["video"] or self.maintenance:
+            if not self.config_ready() or not self.c["video"] or self.updating:
                 self.video_status="disabled";await asyncio.sleep(1);continue
             c=self.c.copy();g=self.generation
             proc=None
             try:
-                async with self.session.post("http://"+c["board"]+"/camera",json=dict(resolution=c["resolution"],quality=c["quality"]),auth=BasicAuth("admin",c["token"])) as response: response.raise_for_status()
-                proc=await asyncio.create_subprocess_exec("ffmpeg","-nostdin","-loglevel","warning","-rw_timeout","5000000","-f","mpjpeg","-i",f'http://{c["board"]}:81/stream',"-an","-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-r",str(c["fps"]),"-crf",str(c["crf"]),"-g",str(c["fps"]),"-f","rtsp","-rtsp_transport","tcp",f'rtsp://{c["host"]}:8554/{c["name"]}')
-                self.video_status="encoder started"
-                while proc.returncode is None and g==self.generation and not self.maintenance: await asyncio.sleep(.5)
-            except Exception as e: LOG.warning("Video: %s",e)
+                async with self.session.post("http://"+c["board"]+"/camera",json={k:c[k] for k in ("resolution","quality","mirror","flip","exposureAuto","exposure")},auth=BasicAuth("admin",c["token"])) as response: response.raise_for_status()
+                Path("/tmp/preview.jpg").unlink(missing_ok=True)
+                args=["ffmpeg","-nostdin","-loglevel","warning","-rw_timeout","5000000","-f","mpjpeg","-i",f'http://{c["board"]}:81/stream']
+                if not self.maintenance:
+                    args+=["-an","-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-r",str(c["fps"]),"-crf",str(c["crf"]),"-g",str(c["fps"])]
+                    if c["bitrate"]: args+=["-maxrate",str(c["bitrate"])+"k","-bufsize",str(c["bitrate"])+"k"]
+                    args+=["-f","rtsp","-rtsp_transport","tcp",f'rtsp://{c["host"]}:8554/{c["name"]}']
+                args+=["-an","-vf","fps=2,scale=480:-2","-c:v","mjpeg","-threads","1","-q:v","5","-f","image2","-update","1","-atomic_writing","1","/tmp/preview.jpg"]
+                proc=await asyncio.create_subprocess_exec(*args,stderr=asyncio.subprocess.PIPE)
+                async def drain():
+                    async for line in proc.stderr:
+                        self.log("Video: "+line.decode(errors="replace").strip())
+                reader=asyncio.create_task(drain())
+                self.video_status="waiting for frames"
+                started=time.monotonic()
+                try:
+                    while proc.returncode is None and g==self.generation and not self.updating:
+                        p=Path("/tmp/preview.jpg")
+                        fresh=p.exists() and time.time()-p.stat().st_mtime<5
+                        self.video_status=("preview only" if self.maintenance else "encoding") if fresh else "waiting for frames"
+                        if not fresh and time.monotonic()-started>15: raise RuntimeError("No fresh camera frames")
+                        await asyncio.sleep(.5)
+                finally:
+                    reader.cancel()
+                    await asyncio.gather(reader,return_exceptions=True)
+            except Exception as e: self.log("Video retry: "+str(e))
             finally:
                 if proc and proc.returncode is None:
-                    proc.terminate()
+                    try: proc.terminate()
+                    except ProcessLookupError: pass
                     try: await asyncio.wait_for(proc.wait(),3)
                     except asyncio.TimeoutError: proc.kill();await proc.wait()
                 self.video_status="retrying"
@@ -134,22 +165,45 @@ ADMIN=os.environ.get("ADMIN_PASSWORD","")
 if len(ADMIN)<8: raise RuntimeError("Set ADMIN_PASSWORD to at least eight characters")
 @web.middleware
 async def auth(req,handler):
+    if req.path=="/health": return await handler(req)
+    if req.method=="POST" and req.content_type!="application/json": return web.Response(status=415)
     expected="Basic "+base64.b64encode(("admin:"+ADMIN).encode()).decode()
     if not secrets.compare_digest(req.headers.get("Authorization",""),expected): return web.Response(status=401,headers={"WWW-Authenticate":'Basic realm="RoverD"'})
     return await handler(req)
 async def index(req):
     return web.FileResponse("/app/ui.html")
+async def change_config(c, close_manager=True):
+    c=validate(c)
+    async with r.changes:
+        r.updating=True;r.generation+=1;r.connected=False;r.stop();r.test_until=0
+        try:
+            if r.control: await r.control.close()
+            if close_manager and r.manager: await r.manager.close()
+            if r.config_ready():
+                try: await r.apply()
+                except RuntimeError: pass
+            save(c);r.c=c;r.angle=c["tiltHome"];r.board_ok=False
+            r.log("Configuration saved")
+        finally: r.updating=False
 async def configure(req):
-    data=await req.json()
-    try:
-        c=validate(data)
-        r.stop();r.connected=False
-        if r.config_ready():
-            try: await r.apply()
-            except RuntimeError: pass
-        if r.control: await r.control.close()
-        save(c);r.c=c;r.generation+=1;r.board_ok=False
-    except (ValueError,KeyError,OSError) as e: return web.Response(status=400,text=str(e))
+    try: await change_config(await req.json())
+    except (ValueError,KeyError,TypeError,OSError) as e: return web.Response(status=400,text=str(e))
+    return web.json_response({"ok":True})
+async def backup(req):
+    return web.json_response(r.c,headers={"Content-Disposition":"attachment; filename=esp32cam-roverd.json","Cache-Control":"no-store"})
+async def reset(req):
+    if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
+    async with r.changes:
+        r.updating=True;r.generation+=1;r.stop();r.test_until=0;r.connected=False
+        try:
+            if r.control: await r.control.close()
+            if r.manager: await r.manager.close()
+            if r.config_ready():
+                try: await r.apply()
+                except RuntimeError: pass
+            PATH.unlink(missing_ok=True);r.c=DEFAULT.copy();r.angle=0;r.light=False;r.board_ok=False
+            r.log("Container settings reset")
+        finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
     board={}
@@ -158,12 +212,13 @@ async def status(req):
             async with r.session.get("http://"+r.c["board"]+"/status",auth=BasicAuth("admin",r.c["token"])) as response:
                 response.raise_for_status();board=await response.json()
         except Exception: pass
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=board,maintenance=r.maintenance))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=board,maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
     if not p.exists() or time.time()-p.stat().st_mtime>5: return web.Response(status=404)
     return web.FileResponse(p,headers={"Cache-Control":"no-store"})
+async def health(req): return web.json_response({"ok":True})
 async def maintenance(req):
     d=await req.json()
     if type(d.get("enabled")) is not bool: return web.Response(status=400)
@@ -174,7 +229,7 @@ async def maintenance(req):
         except RuntimeError: pass
     return web.json_response({"ok":True})
 async def test(req):
-    if not r.maintenance or not r.config_ready(): return web.Response(status=409,text="Enter maintenance mode first")
+    if not r.maintenance or not r.config_ready() or r.updating: return web.Response(status=409,text="Enter maintenance mode first")
     d=await req.json()
     try:
         l,rr,a,light=d["left"],d["right"],d["angle"],d["light"]
@@ -190,10 +245,42 @@ async def firmware(req):
     name=req.match_info["name"]
     if name not in ("bootloader.bin","partitions.bin","boot_app0.bin","firmware.bin","merged.bin"): raise web.HTTPNotFound()
     return web.FileResponse("/firmware/"+name)
+def management_schema():
+    props={}
+    for k,v in DEFAULT.items():
+        if k=="token": continue
+        props[k]={"type":"boolean" if type(v) is bool else "integer" if type(v) is int else "string"}
+    props["resolution"]["enum"]=["QVGA","VGA","SVGA","XGA"]
+    return {"type":"object","properties":props,"required":list(props),"additionalProperties":False}
+async def management_loop():
+    while True:
+        if r.config_ready() and not r.updating:
+            try:
+                async with r.session.ws_connect("ws://"+r.c["host"]+":65037/rover/management",heartbeat=10,max_msg_size=65536,timeout=3) as ws:
+                    r.manager=ws;r.management_connected=True
+                    public={k:v for k,v in r.c.items() if k!="token"}
+                    await ws.send_json(dict(type="hello",name=r.c["name"],config=public,schema=management_schema(),profiles=dict(video=[],audioCapture=[],audioPlayback=[]),mediaStatus=dict(video=r.video_status,audioCapture="disabled",audioPlayback="disabled"),updateStatus=None))
+                    async for msg in ws:
+                        if msg.type!=WSMsgType.TEXT: continue
+                        try: d=json.loads(msg.data)
+                        except ValueError: continue
+                        if not isinstance(d,dict) or not isinstance(d.get("id"),str): continue
+                        ack=dict(type="ack",id=d["id"],status="ok")
+                        changed=False
+                        try:
+                            if d.get("type")=="config.set":
+                                await change_config({**d["config"],"token":r.c["token"]},False);changed=True
+                            else: raise ValueError("Unsupported management action; use the container UI or update the Docker image")
+                        except Exception as e: ack.update(status="error",error=str(e))
+                        await ws.send_json(ack)
+                        if changed: break
+            except Exception as e: r.log("Management disconnected: "+str(e))
+            finally: r.manager=None;r.management_connected=False
+        await asyncio.sleep(2)
 async def lifecycle(app):
     async with ClientSession(timeout=ClientTimeout(total=.6)) as session:
         r.session=session
-        tasks=[asyncio.create_task(f()) for f in (r.heartbeat,r.mrr,r.video)]
+        tasks=[asyncio.create_task(f()) for f in (r.heartbeat,r.mrr,r.video,management_loop)]
         yield
         r.connected=False;r.stop()
         if r.config_ready():
@@ -202,6 +289,6 @@ async def lifecycle(app):
         for t in tasks:t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
-app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
+app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/health",health),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
 app.cleanup_ctx.append(lifecycle)
 if __name__=="__main__": web.run_app(app,port=8080)
