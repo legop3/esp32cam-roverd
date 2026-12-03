@@ -37,6 +37,8 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python3 -m py_compile bridge.py && python3 -m unittest discover -s tests -v
+      - name: Test browser reset sequences
+        run: node --test tests/serial-reset.test.mjs
       - name: Build native smoke-test image
         run: docker build --build-arg FIRMWARE_VERSION=${{ github.sha }} -t roverd-test .
       - name: Test actual container startup and installer
