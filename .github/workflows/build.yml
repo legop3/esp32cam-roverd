@@ -1,5 +1,8 @@
 name: Build
 on: [push, pull_request, workflow_dispatch]
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   firmware:
     runs-on: ubuntu-latest
@@ -8,13 +11,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install platformio==6.1.18
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            .pio/libdeps
+            .pio/build
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'partitions.csv') }}-${{ github.sha }}
+          restore-keys: |
+            pio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'partitions.csv') }}-
+      - run: pip install platformio==6.1.18 esptool==4.8.1
       - run: pio run
       - run: |
           mkdir firmware
           cp .pio/build/esp32cam/{bootloader,partitions,firmware}.bin firmware/
           cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin firmware/
-          pip install esptool==4.8.1
           python -m esptool --chip esp32 merge_bin -o firmware/merged.bin --flash_mode dio --flash_size 4MB 0x1000 firmware/bootloader.bin 0x8000 firmware/partitions.bin 0xe000 firmware/boot_app0.bin 0x10000 firmware/firmware.bin
       - uses: actions/upload-artifact@v4
         with:
@@ -22,7 +34,15 @@ jobs:
           path: firmware/
   container:
     needs: firmware
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -39,8 +59,19 @@ jobs:
       - run: python3 -m py_compile bridge.py && python3 -m unittest discover -s tests -v
       - name: Test browser reset sequences
         run: node --test tests/serial-reset.test.mjs
+      - uses: docker/setup-buildx-action@v3
       - name: Build native smoke-test image
-        run: docker build --build-arg FIRMWARE_VERSION=${{ github.sha }} -t roverd-test .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: roverd-test
+          build-args: FIRMWARE_VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=roverd-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=roverd-${{ matrix.arch }}
+          provenance: false
+          sbom: false
       - name: Test actual container startup and installer
         run: |
           set -euo pipefail
@@ -76,18 +107,34 @@ jobs:
           curl -fsS -H 'Content-Type: application/json' -d '{"ssid":"Test WiFi","password":"password123","server":"192.168.1.10","port":8080}' http://127.0.0.1:8080/download-flash -o /tmp/personalized.bin
           curl -fsS http://127.0.0.1:8080/config -o /tmp/paired.json
           python3 -c 'import json,pathlib; b=pathlib.Path("/tmp/personalized.bin").read_bytes(); original=pathlib.Path("firmware/merged.bin").read_bytes(); assert len(b)==0x311000 and b.startswith(original); p=b[0x310000:]; assert p.startswith(b"ROVERCFG1\n"); d=json.loads(p[10:].split(b"\0",1)[0]); assert d["ssid"]=="Test WiFi" and d["server"]=="192.168.1.10" and d["token"]==json.load(open("/tmp/paired.json"))["token"]'
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Push tested native image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          image=ghcr.io/legop3/esp32cam-roverd:${{ github.sha }}-${{ matrix.arch }}
+          docker tag roverd-test "$image"
+          docker push "$image"
+  publish:
+    needs: container
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          context: .
-          build-args: FIRMWARE_VERSION=${{ github.sha }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-          tags: ghcr.io/legop3/esp32cam-roverd:latest,ghcr.io/legop3/esp32cam-roverd:${{ github.sha }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-architecture manifest
+        run: |
+          image=ghcr.io/legop3/esp32cam-roverd
+          docker buildx imagetools create -t "$image:latest" -t "$image:${{ github.sha }}" "$image:${{ github.sha }}-amd64" "$image:${{ github.sha }}-arm64"
+          docker buildx imagetools inspect "$image:latest"
