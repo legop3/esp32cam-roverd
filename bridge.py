@@ -33,7 +33,7 @@ def load():
 
 class Rover:
     def __init__(self):
-        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.pipe=None;self.pipe_ack=None;self.pipe_status={};self.board_events=deque(maxlen=200);self.board_event_keys=set();self.board_last_seen=None;self.frame=None;self.frame_seq=0;self.frame_event=asyncio.Event();self.frame_time=0;self.video_pipe=None;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
+        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.pipe=None;self.pipe_ack=None;self.output_sent=0;self.output_acked=0;self.output_timeouts=0;self.last_ack_ms=None;self.pipe_status={};self.board_events=deque(maxlen=200);self.board_event_keys=set();self.board_last_seen=None;self.frame=None;self.frame_seq=0;self.frame_event=asyncio.Event();self.frame_time=0;self.video_pipe=None;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
     def log(self,message):
         self.events.append({"time":time.time(),"message":str(message)[:500]})
         LOG.info("%s",message)
@@ -53,13 +53,20 @@ class Rover:
                 self.pipe_ack=asyncio.get_running_loop().create_future()
                 ident=secrets.token_hex(8)
                 self.pipe_ack_id=ident
+                started=time.monotonic()
                 await pipe.send_json(dict(type="output",id=ident,**self.output(),camera={k:self.c[k] for k in ("resolution","quality","mirror","flip","exposureAuto","exposure")},video=self.c["video"]))
-                await asyncio.wait_for(self.pipe_ack,1.0)
+                self.output_sent+=1
+                await asyncio.wait_for(self.pipe_ack,2.0)
+                if self.pipe is not pipe: raise RuntimeError("Hardware socket replaced")
+                self.output_acked+=1;self.last_ack_ms=round((time.monotonic()-started)*1000,1)
                 self.board_ok=True
             except Exception as exc:
                 self.board_ok=False;self.stop()
                 self.log("Hardware output failed: "+type(exc).__name__+": "+str(exc))
-                if not pipe.closed: await pipe.close(code=1011,message=b"Output acknowledgement failed")
+                if isinstance(exc,asyncio.TimeoutError): self.output_timeouts+=1
+                # Do not tear down a live connection on an isolated missed ACK.
+                # The firmware watchdog stops the wheels; the next snapshot is neutral.
+                # WebSocket heartbeat detects an actually dead connection.
                 raise RuntimeError("Hardware pipe unavailable") from exc
             finally: self.pipe_ack=None
     def state(self):
@@ -231,7 +238,7 @@ async def reset(req):
         finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,videoSocket=r.video_pipe is not None and not r.video_pipe.closed,framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status,boardLastSeenSeconds=round(time.monotonic()-r.board_last_seen,2) if r.board_last_seen is not None else None,boardEvents=list(r.board_events),maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,controlSocket=r.pipe is not None and not r.pipe.closed,outputsSent=r.output_sent,outputsAcked=r.output_acked,outputTimeouts=r.output_timeouts,lastAckMs=r.last_ack_ms,videoSocket=r.video_pipe is not None and not r.video_pipe.closed,framesReceived=r.frame_seq,frameAgeSeconds=round(time.monotonic()-r.frame_time,2) if r.frame_time else None,board=r.pipe_status,boardLastSeenSeconds=round(time.monotonic()-r.board_last_seen,2) if r.board_last_seen is not None else None,boardEvents=list(r.board_events),maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
@@ -312,7 +319,7 @@ def pipe_auth(req):
     return bool(expected) and secrets.compare_digest(req.headers.get("Authorization",""),"Bearer "+expected)
 async def pipe_control(req):
     if not pipe_auth(req): return web.Response(status=401)
-    ws=web.WebSocketResponse(heartbeat=5,max_msg_size=4096)
+    ws=web.WebSocketResponse(heartbeat=15,compress=False,max_msg_size=4096)
     await ws.prepare(req)
     old=r.pipe;r.stop();r.board_ok=False;r.pipe=ws
     if old is not None: await old.close()
@@ -335,9 +342,11 @@ async def pipe_control(req):
                     r.board_events.append(dict(bootId=key[0],seq=key[1],uptimeMs=d["uptimeMs"],message=d["message"][:128],time=time.time()))
                     r.board_event_keys.add(key)
                     LOG.info("ESP32 [%s/%s] %s",key[0],key[1],d["message"][:128])
-            elif d.get("type")=="ack" and d.get("id")==getattr(r,"pipe_ack_id",None) and r.pipe_ack and not r.pipe_ack.done():
-                if d.get("ok") is True: r.pipe_ack.set_result(True)
-                else: r.pipe_ack.set_exception(RuntimeError("Board rejected output"))
+            elif d.get("type")=="ack":
+                if d.get("id")==getattr(r,"pipe_ack_id",None) and r.pipe_ack is not None and not r.pipe_ack.done():
+                    if d.get("ok") is True: r.pipe_ack.set_result(True)
+                    else: r.pipe_ack.set_exception(RuntimeError("Board rejected output"))
+                else: r.log("Late or unmatched hardware ACK")
     finally:
         if r.pipe is ws:
             r.pipe=None;r.board_ok=False;r.stop()
@@ -346,7 +355,7 @@ async def pipe_control(req):
     return ws
 async def pipe_video(req):
     if not pipe_auth(req): return web.Response(status=401)
-    ws=web.WebSocketResponse(heartbeat=10,max_msg_size=524288)
+    ws=web.WebSocketResponse(heartbeat=15,compress=False,max_msg_size=524288)
     await ws.prepare(req)
     old=r.video_pipe;r.video_pipe=ws;r.frame=None
     r.log("ESP32 video pipe connected")

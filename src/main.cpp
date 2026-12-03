@@ -30,7 +30,7 @@ struct DiagnosticEvent {uint32_t seq,ms;char message[128];};
 static DiagnosticEvent events[32];
 static uint32_t eventSeq=0,bootId=0;
 static portMUX_TYPE eventLock=portMUX_INITIALIZER_UNLOCKED;
-static std::atomic<uint32_t> outputsReceived{0},outputsRejected{0},framesCaptured{0},lastFrameBytes{0},lastFrameMs{0},wifiDisconnectReason{0};
+static std::atomic<uint32_t> ackSent{0},ackFailed{0},lastAckMs{0},outputsReceived{0},outputsRejected{0},framesCaptured{0},lastFrameBytes{0},lastFrameMs{0},wifiDisconnectReason{0};
 void diag(const char* fmt,...){
  char msg[128];va_list args;va_start(args,fmt);vsnprintf(msg,sizeof(msg),fmt,args);va_end(args);
  portENTER_CRITICAL(&eventLock);
@@ -44,7 +44,7 @@ void sendEvents(){
  portENTER_CRITICAL(&eventLock);latest=eventSeq;portEXIT_CRITICAL(&eventLock);
  if(!controlReady)return;
  if(latest-sent>32)sent=latest-32;
- for(int i=0;i<4&&sent<latest;i++){
+ for(int i=0;i<1&&sent<latest;i++){
   DiagnosticEvent e;
   portENTER_CRITICAL(&eventLock);e=events[sent%32];portEXIT_CRITICAL(&eventLock);
   if(e.seq!=sent+1){sent=latest>32?latest-32:0;break;}
@@ -76,7 +76,8 @@ bool readConfig(){
  int port=d["port"]|0;if(port<1||port>65535)return false;serverPort=port;
  return ssid.length()>0&&ssid.length()<=32&&key.length()<=63&&token.length()==48&&server.length()>0;
 }
-String appliedCamera;
+String appliedCamera,pendingCamera;
+SemaphoreHandle_t settingsMutex;
 void cameraSettings(JsonVariantConst d){
  if(!cam||!d.is<JsonObjectConst>())return;
  String serialized;serializeJson(d,serialized);if(serialized==appliedCamera)return;
@@ -88,7 +89,7 @@ void cameraSettings(JsonVariantConst d){
  xSemaphoreGive(cameraMutex);
 }
 void status(){
- JsonDocument d;d["type"]="status";d["protocol"]=2;d["camera"]=cam;d["cameraError"]=esp_err_to_name(cameraError);d["psramBytes"]=ESP.getPsramSize();d["videoTask"]=videoTaskStarted;d["videoEnabled"]=videoEnabled.load();d["videoConnected"]=videoConnected.load();d["framesSent"]=framesSent.load();d["captureFailures"]=captureFailures.load();d["sendFailures"]=sendFailures.load();d["maxCameraSize"]=maxCameraSize==FRAMESIZE_XGA?"XGA":"QVGA";d["hostname"]=boardHostname;d["ip"]=WiFi.localIP().toString();d["rssi"]=WiFi.RSSI();d["heap"]=ESP.getFreeHeap();d["uptimeMs"]=millis();d["bootId"]=bootId;d["resetReason"]=(int)esp_reset_reason();d["wifiStatus"]=(int)WiFi.status();d["wifiDisconnectReason"]=wifiDisconnectReason.load();d["freePsram"]=ESP.getFreePsram();d["minHeap"]=ESP.getMinFreeHeap();d["largestFreeBlock"]=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);d["outputsReceived"]=outputsReceived.load();d["outputsRejected"]=outputsRejected.load();d["framesCaptured"]=framesCaptured.load();d["lastFrameBytes"]=lastFrameBytes.load();d["lastFrameMs"]=lastFrameMs.load();String out;serializeJson(d,out);control.sendTXT(out);
+ JsonDocument d;d["type"]="status";d["protocol"]=2;d["camera"]=cam;d["cameraError"]=esp_err_to_name(cameraError);d["psramBytes"]=ESP.getPsramSize();d["videoTask"]=videoTaskStarted;d["videoEnabled"]=videoEnabled.load();d["videoConnected"]=videoConnected.load();d["framesSent"]=framesSent.load();d["captureFailures"]=captureFailures.load();d["sendFailures"]=sendFailures.load();d["maxCameraSize"]=maxCameraSize==FRAMESIZE_XGA?"XGA":"QVGA";d["hostname"]=boardHostname;d["ip"]=WiFi.localIP().toString();d["rssi"]=WiFi.RSSI();d["heap"]=ESP.getFreeHeap();d["uptimeMs"]=millis();d["bootId"]=bootId;d["resetReason"]=(int)esp_reset_reason();d["wifiStatus"]=(int)WiFi.status();d["wifiDisconnectReason"]=wifiDisconnectReason.load();d["freePsram"]=ESP.getFreePsram();d["minHeap"]=ESP.getMinFreeHeap();d["largestFreeBlock"]=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);d["outputsReceived"]=outputsReceived.load();d["ackSent"]=ackSent.load();d["ackFailed"]=ackFailed.load();d["lastAckMs"]=lastAckMs.load();d["outputsRejected"]=outputsRejected.load();d["framesCaptured"]=framesCaptured.load();d["lastFrameBytes"]=lastFrameBytes.load();d["lastFrameMs"]=lastFrameMs.load();String out;serializeJson(d,out);control.sendTXT(out);
 }
 void controlEvent(WStype_t type,uint8_t* data,size_t len){
  if(type==WStype_CONNECTED){diag("Control socket connected");safeStop();controlReady=true;sent=0;status();return;}
@@ -99,14 +100,15 @@ void controlEvent(WStype_t type,uint8_t* data,size_t len){
  bool ok=d["light"].is<bool>()&&d["video"].is<bool>();
  for(auto k:{"left","right","tilt","neutralLeft","neutralRight"})if(!d[k].is<int>()||d[k].as<int>()<1000||d[k].as<int>()>2000)ok=false;
  int nl=d["neutralLeft"]|0,nr=d["neutralRight"]|0;if(nl<1400||nl>1600||nr<1400||nr>1600)ok=false;
- if(ok){xSemaphoreTake(mutex,portMAX_DELAY);if(nl!=neutralL||nr!=neutralR){neutralL=nl;neutralR=nr;p.putInt("nl",nl);p.putInt("nr",nr);}pulse(1,d["left"]);pulse(2,d["right"]);pulse(3,d["tilt"]);digitalWrite(4,d["light"].as<bool>());deadline=esp_timer_get_time()+750000;xSemaphoreGive(mutex);bool enabled=d["video"].as<bool>();if(videoEnabled.exchange(enabled)!=enabled)diag("Video command: %s",enabled?"enabled":"disabled");}
+ if(ok){xSemaphoreTake(mutex,portMAX_DELAY);if(nl!=neutralL||nr!=neutralR){neutralL=nl;neutralR=nr;p.putInt("nl",nl);p.putInt("nr",nr);}pulse(1,d["left"]);pulse(2,d["right"]);pulse(3,d["tilt"]);digitalWrite(4,d["light"].as<bool>());deadline=esp_timer_get_time()+750000;xSemaphoreGive(mutex);}
  if(!ok){if(++outputsRejected==1)diag("Rejected invalid output snapshot");}
- JsonDocument reply;reply["type"]="ack";reply["id"]=d["id"];reply["ok"]=ok;String out;serializeJson(reply,out);control.sendTXT(out);
- if(ok)cameraSettings(d["camera"]);
+ JsonDocument reply;reply["type"]="ack";reply["id"]=d["id"].as<const char*>();reply["ok"]=ok;String out;serializeJson(reply,out);uint32_t start=millis();bool sentOk=control.sendTXT(out);lastAckMs=millis()-start;if(sentOk){if(++ackSent==1)diag("First output ACK sent");}else{++ackFailed;diag("Output ACK send failed after %u ms",(unsigned)lastAckMs.load());}
+ if(ok&&sentOk){bool enabled=d["video"].as<bool>();if(videoEnabled.exchange(enabled)!=enabled)diag("Video command: %s",enabled?"enabled":"disabled");if(xSemaphoreTake(settingsMutex,0)==pdTRUE){String next;serializeJson(d["camera"],next);if(next!=pendingCamera)pendingCamera=next;xSemaphoreGive(settingsMutex);}}
 }
 void videoTask(void*){
  video.begin(server.c_str(),serverPort,"/pipe/video","");video.setAuthorization(authHeader.c_str());video.onEvent([](WStype_t type,uint8_t*,size_t){if(type==WStype_CONNECTED){videoConnected=true;diag("Video socket connected");}else if(type==WStype_DISCONNECTED||type==WStype_ERROR){videoConnected=false;diag("Video socket event %d",(int)type);}});video.setReconnectInterval(2000);video.enableHeartbeat(10000,3000,2);
  for(;;){
+   String settings;if(xSemaphoreTake(settingsMutex,0)==pdTRUE){settings=pendingCamera;xSemaphoreGive(settingsMutex);}if(settings.length()&&settings!=appliedCamera){JsonDocument d;if(!deserializeJson(d,settings))cameraSettings(d.as<JsonVariantConst>());}
    if(WiFi.status()==WL_CONNECTED&&videoEnabled&&cam){
      video.loop();
      if(video.isConnected()&&xSemaphoreTake(cameraMutex,pdMS_TO_TICKS(20))==pdTRUE){
@@ -118,7 +120,7 @@ void videoTask(void*){
    vTaskDelay(pdMS_TO_TICKS(60));
  }
 }
-void setup(){Serial.begin(115200);bootId=esp_random();diag("Boot: reset reason=%d, heap=%u, PSRAM=%u",(int)esp_reset_reason(),ESP.getFreeHeap(),ESP.getPsramSize());p.begin("pipe",false);provisioned=readConfig();cameraMutex=xSemaphoreCreateMutex();
+void setup(){Serial.begin(115200);bootId=esp_random();diag("Boot: reset reason=%d, heap=%u, PSRAM=%u",(int)esp_reset_reason(),ESP.getFreeHeap(),ESP.getPsramSize());p.begin("pipe",false);provisioned=readConfig();cameraMutex=xSemaphoreCreateMutex();settingsMutex=xSemaphoreCreateMutex();
 neutralL=constrain(p.getInt("nl",1500),1400,1600);neutralR=constrain(p.getInt("nr",1500),1400,1600);mutex=xSemaphoreCreateMutex();pinMode(4,OUTPUT);digitalWrite(4,LOW);ledc_timer_config_t t={};t.speed_mode=LEDC_LOW_SPEED_MODE;t.timer_num=LEDC_TIMER_1;t.duty_resolution=LEDC_TIMER_16_BIT;t.freq_hz=50;t.clk_cfg=LEDC_AUTO_CLK;ledc_timer_config(&t);int pins[]={13,14,15};for(int i=0;i<3;i++){ledc_channel_config_t c={};c.gpio_num=pins[i];c.speed_mode=LEDC_LOW_SPEED_MODE;c.channel=(ledc_channel_t)(i+1);c.timer_sel=LEDC_TIMER_1;c.duty=(i==0?neutralL:i==1?neutralR:1500)*65536UL/20000;ledc_channel_config(&c);}
 esp_timer_create_args_t a={};a.callback=watchdog;a.name="deadman";esp_timer_handle_t w;esp_timer_create(&a,&w);esp_timer_start_periodic(w,25000);
 
@@ -135,7 +137,7 @@ esp_timer_create_args_t a={};a.callback=watchdog;a.name="deadman";esp_timer_hand
  diag("Starting WiFi association");WiFi.begin(ssid.c_str(),key.c_str());
 }
 void loop(){static uint32_t lastStatus=0;
- if(provisioned&&WiFi.status()==WL_CONNECTED){control.loop();sendEvents();if(controlReady&&millis()-lastStatus>2000){status();lastStatus=millis();}}
+ if(provisioned&&WiFi.status()==WL_CONNECTED){control.loop();if(controlReady&&millis()-lastStatus>2000){status();lastStatus=millis();}static uint32_t lastEvents=0;if(controlReady&&millis()-lastEvents>=250){sendEvents();lastEvents=millis();}}
  else {if(controlReady)control.disconnect();controlReady=false;videoEnabled=false;safeStop();}
  delay(2);
 }
