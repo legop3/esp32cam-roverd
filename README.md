@@ -1,38 +1,28 @@
 # ESP32-CAM RoverD
 
-AI-Thinker classic ESP32-CAM with OV2640. Native MRR control on TCP 65037, JPEG video on TCP 81 with a network-side H.264 relay.
+The AI-Thinker ESP32-CAM is a hardware pipe only. The GHCR container owns MRR registration, control translation, calibration, reconnects, configuration and H.264 encoding. One container per rover.
 
-| Function | GPIO |
-|---|---|
-| Left continuous servo | 13 |
-| Right continuous servo | 14 |
-| Position servo | 15 |
-| Onboard white LED | 4 |
+## Hardware
 
-Do not use microSD. GPIO15 is a boot strap pin; avoid external pull-downs. Power servos from a regulated supply sized for simultaneous stall current, connect grounds, never use the board's 3.3V rail. Verify 3.3V signal compatibility. Raise wheels before first power-up. Use an accessible power switch.
+GPIO13 left continuous servo, GPIO14 right continuous servo, GPIO15 positional tilt servo, GPIO4 onboard headlight. No SD card. GPIO15 is a strap pin; do not drive it externally during boot. Separate regulated servo power sized for stall current, shared ground, compatible 3.3V signals. Lift wheels before testing; servos may twitch during reset. Physical power switch required.
 
-## Install
+## Flash once
 
-Install PlatformIO and connect a 3.3V logic USB UART with adequate board power. Hold GPIO0 low for upload, release and reset afterward.
+Install PlatformIO, enter board flash mode and run:
 
     pio run -t upload
     pio device monitor
 
-Serial prints the randomly generated admin/AP password. Join the esp32cam-* setup AP and open http://192.168.4.1/ (username admin). Configure WiFi, MRR hostname/IP, identity and wheel neutral/span/inversion. Save and reboot. Locate DHCP address on router. Calibrate neutral with wheels lifted. Right wheel inverted by default. Nominal mm/s is not measured. Tilt is -45..45 degrees, 1000..2000 us. Motor PWM uses separate low-speed LEDC timer from camera clock. Independent 1.5 s deadman requires repeated drive commands; verify MRR sends them. Disconnect stops motion. Network interfaces are intended for isolated trusted networks: HTTP Basic authentication for configuration, unencrypted control, unauthenticated video. 
+Release GPIO0 and reset after flashing. Serial prints the board's unique password. Join esp32-pipe-* AP with that password. Open http://192.168.4.1/ as admin with the same password and set Wi-Fi. Reserve the board's DHCP address. The board has no MRR address, identity or calibration settings.
 
-## Video
+## Container
 
-Reserve board DHCP address. On a network host that reaches board and MRR:
-
-    cd relay
     cp .env.example .env
-    # Edit .env with board IP, MRR IP and exact rover name
+    # set a strong ADMIN_PASSWORD
     docker compose up -d
 
-One MJPEG client at a time at http://BOARD_IP:81/stream. Relay publishes H.264 to MRR RTSP.
+Open http://CONTAINER_HOST:8080 as admin with ADMIN_PASSWORD. Configure board IP/password, MRR host, rover identity, wheel calibration and camera tilt. Save. The container directly connects to MRR port 65037 and publishes H.264 to port 8554. No separate relay.
 
-## Scope and verification
+The board accepts authenticated complete PWM snapshots at /output and serves MJPEG on :81/stream. Container repeats outputs every 150 ms; hardware stops wheels if no accepted snapshot for 750 ms. MRR disconnect stops wheels. Commands persist until replaced while the connection remains alive. Wheel speed is nominal, not measured. The pipe boots at 1500 us neutral until calibrated by the container. Use servos whose physical neutral is near 1500 us. HTTP and MRR are unencrypted; video is unauthenticated. Isolate on trusted rover LAN. No audio, battery, docking or OI hardware.
 
-Implements hello, complete roverState, drive, servo, headlight, cancellation stop and command ACKs. Unsupported commands return errors; unavailable sensors are null. No fabricated wheel speeds, battery, docking, audio or Linux management. Protocol: https://github.com/legop3/MultiRoombaRover/blob/main/docs/rover-protocol.md
-
-CI builds firmware; hardware verification is pending. Test neutral, direction, tilt clearance, headlight, commands, disconnect, stale-drive stop, reconnect and video relay before operation. Not a hardware-certified release.
+CI builds firmware and publishes amd64/arm64 images to ghcr.io/legop3/esp32cam-roverd:latest. Package visibility may need to be set public in GitHub. Hardware tests and MRR integration tests remain required. 

@@ -1,0 +1,10 @@
+services:
+  roverd:
+    image: ghcr.io/legop3/esp32cam-roverd:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}

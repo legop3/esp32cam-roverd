@@ -1,2 +1,4 @@
 .pio/
-relay/.env
+.env
+data/
+__pycache__/
