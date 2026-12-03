@@ -167,7 +167,7 @@ class Rover:
 
 r=Rover()
 ADMIN=os.environ.get("ADMIN_PASSWORD","")
-if len(ADMIN)<8: raise RuntimeError("Set ADMIN_PASSWORD to at least eight characters")
+
 @web.middleware
 async def auth(req,handler):
     if req.path in ("/health","/pipe/control","/pipe/video"): return await handler(req)
@@ -176,7 +176,7 @@ async def auth(req,handler):
         return await handler(req)
     if req.method=="POST" and req.content_type!="application/json": return web.Response(status=415)
     expected="Basic "+base64.b64encode(("admin:"+ADMIN).encode()).decode()
-    if not secrets.compare_digest(req.headers.get("Authorization",""),expected): return web.Response(status=401,headers={"WWW-Authenticate":'Basic realm="RoverD"'})
+    if ADMIN and not secrets.compare_digest(req.headers.get("Authorization",""),expected): return web.Response(status=401,headers={"WWW-Authenticate":'Basic realm="RoverD"'})
     return await handler(req)
 async def index(req):
     return web.FileResponse("/app/ui.html")

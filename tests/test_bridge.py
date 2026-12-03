@@ -1,5 +1,5 @@
 import os, tempfile, unittest, asyncio
-os.environ["ADMIN_PASSWORD"]="test-password"
+os.environ.pop("ADMIN_PASSWORD",None)
 tmp=tempfile.TemporaryDirectory()
 os.environ["CONFIG_PATH"]=tmp.name+"/config.json"
 import bridge

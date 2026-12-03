@@ -7,6 +7,3 @@ services:
       - "8443:8443"
     volumes:
       - ./data:/data
-    environment:
-      TLS_HOST: ${TLS_HOST:-localhost}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}

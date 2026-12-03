@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           trap 'docker logs roverd-test || true; docker inspect --format="{{json .State}}" roverd-test || true; docker rm -f roverd-test || true' EXIT
-          docker run -d --name roverd-test -e ADMIN_PASSWORD=test-password -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 roverd-test
+          docker run -d --name roverd-test -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 roverd-test
           ready=0
           for attempt in $(seq 1 45); do
             if [ "$(docker inspect --format='{{.State.Running}}' roverd-test)" != true ]; then
@@ -57,15 +57,15 @@ jobs:
             sleep 1
           done
           test "$ready" = 1
-          curl -kfsS -u admin:test-password https://127.0.0.1:8443/ -o /tmp/roverd-ui.html
+          curl -kfsS https://127.0.0.1:8443/ -o /tmp/roverd-ui.html
           grep -q 'Build &amp; flash' /tmp/roverd-ui.html
-          curl -kfsS -u admin:test-password https://127.0.0.1:8443/assets/installer.js -o /tmp/installer.js
+          curl -kfsS https://127.0.0.1:8443/assets/installer.js -o /tmp/installer.js
           test -s /tmp/installer.js
-          curl -kfsS -u admin:test-password https://127.0.0.1:8443/firmware/firmware.bin -o /tmp/firmware.bin
+          curl -kfsS https://127.0.0.1:8443/firmware/firmware.bin -o /tmp/firmware.bin
           cmp firmware/firmware.bin /tmp/firmware.bin
-          curl -kfsS -u admin:test-password https://127.0.0.1:8443/config | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="esp32cam"'
-          curl -kfsS -u admin:test-password -H 'Content-Type: application/json' -d '{"enabled":true}' https://127.0.0.1:8443/maintenance
-          curl -kfsS -u admin:test-password -H 'Content-Type: application/json' -d '{"ssid":"Test WiFi","password":"password123","server":"192.168.1.10","port":8080}' https://127.0.0.1:8443/prepare-flash | python3 -c 'import json,sys,base64; d=json.load(sys.stdin); assert len(base64.b64decode(d["config"]))==4096'
+          curl -kfsS https://127.0.0.1:8443/config | python3 -c 'import json,sys; assert json.load(sys.stdin)["name"]=="esp32cam"'
+          curl -kfsS -H 'Content-Type: application/json' -d '{"enabled":true}' https://127.0.0.1:8443/maintenance
+          curl -kfsS -H 'Content-Type: application/json' -d '{"ssid":"Test WiFi","password":"password123","server":"192.168.1.10","port":8080}' https://127.0.0.1:8443/prepare-flash | python3 -c 'import json,sys,base64; d=json.load(sys.stdin); assert len(base64.b64decode(d["config"]))==4096'
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
