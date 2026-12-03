@@ -1,4 +1,4 @@
-import asyncio, json, os, re, logging, secrets, base64, math, time
+import asyncio, json, os, re, logging, secrets, base64, math, time, ssl, subprocess, ipaddress
 from collections import deque
 from pathlib import Path
 from html import escape
@@ -290,5 +290,34 @@ async def lifecycle(app):
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
 app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.get("/health",health),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
+app.router.add_static("/assets/", "/app/assets") if Path("/app/assets").is_dir() else None
 app.cleanup_ctx.append(lifecycle)
-if __name__=="__main__": web.run_app(app,port=8080)
+def tls_context():
+    cert=Path(os.environ.get("TLS_CERT","/data/tls/cert.pem"))
+    key=Path(os.environ.get("TLS_KEY","/data/tls/key.pem"))
+    if not cert.exists() or not key.exists():
+        if "TLS_CERT" in os.environ or "TLS_KEY" in os.environ:
+            raise RuntimeError("Configured TLS certificate or key is missing")
+        cert.parent.mkdir(parents=True,exist_ok=True)
+        host=os.environ.get("TLS_HOST","localhost")
+        try: san="IP:"+str(ipaddress.ip_address(host))
+        except ValueError:
+            if not re.fullmatch(r"[a-zA-Z0-9.-]+",host): raise ValueError("Invalid TLS_HOST")
+            san="DNS:"+host
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","825","-keyout",str(key),"-out",str(cert),"-subj","/CN="+host,"-addext","subjectAltName=DNS:localhost,IP:127.0.0.1,"+san],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        key.chmod(0o600)
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert,key)
+    return ctx
+
+async def serve():
+    runner=web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner,"0.0.0.0",8080).start()
+        await web.TCPSite(runner,"0.0.0.0",8443,ssl_context=tls_context()).start()
+        await asyncio.Event().wait()
+    finally: await runner.cleanup()
+
+if __name__=="__main__": asyncio.run(serve())

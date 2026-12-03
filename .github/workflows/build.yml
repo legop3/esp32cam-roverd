@@ -39,9 +39,11 @@ jobs:
       - run: python3 -m py_compile bridge.py && python3 -m unittest discover -s tests -v
       - run: |
           docker build -t roverd-test .
-          docker run -d --name roverd-test -e ADMIN_PASSWORD=test-password -p 127.0.0.1:8080:8080 roverd-test
+          docker run -d --name roverd-test -e ADMIN_PASSWORD=test-password -p 127.0.0.1:8080:8080 -p 127.0.0.1:8443:8443 roverd-test
           curl --retry 10 --retry-connrefused --retry-delay 1 --fail http://127.0.0.1:8080/health
           curl --fail -u admin:test-password http://127.0.0.1:8080/firmware/manifest.json
+          curl -k --fail --retry 10 --retry-connrefused --retry-delay 1 https://127.0.0.1:8443/health
+          curl -k --fail -u admin:test-password https://127.0.0.1:8443/assets/install-button.js -o /tmp/install-button.js
           docker rm -f roverd-test
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -58,34 +60,3 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           tags: ghcr.io/legop3/esp32cam-roverd:latest,ghcr.io/legop3/esp32cam-roverd:${{ github.sha }}
-  pages:
-    needs: firmware
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    concurrency:
-      group: pages
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: esp32cam-firmware
-          path: firmware
-      - run: |
-          cp firmware/merged.bin site/
-          python -c 'import json,os; print(json.dumps({"name":"ESP32-CAM RoverD hardware pipe","version":os.environ["GITHUB_SHA"],"new_install_prompt_erase":False,"builds":[{"chipFamily":"ESP32","parts":[{"path":"merged.bin","offset":0}]}]}))' > site/manifest.json
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-      - uses: actions/deploy-pages@v4
-        id: deploy
