@@ -33,12 +33,12 @@ def load():
 
 class Rover:
     def __init__(self):
-        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
+        self.c=load();self.generation=0;self.left=self.right=0;self.angle=0;self.light=False;self.connected=False;self.board_ok=False;self.video_status="stopped";self.control=None;self.session=None;self.io=asyncio.Lock();self.maintenance=False;self.test_until=0;self.camera_generation=-1;self.pipe=None;self.pipe_ack=None;self.pipe_status={};self.frame=None;self.frame_seq=0;self.frame_event=asyncio.Event();self.frame_time=0;self.video_pipe=None;self.changes=asyncio.Lock();self.events=deque(maxlen=200);self.management_connected=False;self.manager=None;self.updating=False;self.angle=self.c["tiltHome"]
     def log(self,message):
         self.events.append({"time":time.time(),"message":str(message)[:500]})
         LOG.info("%s",message)
     def stop(self): self.left=self.right=0
-    def config_ready(self): return bool(self.c["board"] and self.c["host"] and self.c["token"])
+    def config_ready(self): return bool(self.c["host"] and self.c["token"])
     def output(self):
         c=self.c
         def wheel(v,n,s,i): return max(1000,min(2000,round(n+(-1 if i else 1)*v*s/c["speed"])))
@@ -46,15 +46,21 @@ class Rover:
         return dict(left=wheel(self.left,c["ln"],c["ls"],c["li"]),right=wheel(self.right,c["rn"],c["rs"],c["ri"]),neutralLeft=c["ln"],neutralRight=c["rn"],tilt=round(c["tmin"]+(a+45)/90*(c["tmax"]-c["tmin"])),light=self.light)
     async def apply(self):
         async with self.io:
-            c=self.c
+            pipe=self.pipe
+            if not pipe or pipe.closed:
+                self.board_ok=False;self.stop();raise RuntimeError("Hardware pipe unavailable")
             try:
-                async with self.session.post("http://"+c["board"]+"/output",json=self.output(),auth=BasicAuth("admin",c["token"])) as resp:
-                    resp.raise_for_status()
-                    if not self.board_ok: self.log("Hardware connected")
-                    self.board_ok=True
-            except (Exception) as exc:
-                if self.board_ok: self.log("Hardware connection lost")
-                self.board_ok=False;self.stop();raise RuntimeError("Hardware pipe unavailable") from exc
+                self.pipe_ack=asyncio.get_running_loop().create_future()
+                ident=secrets.token_hex(8)
+                self.pipe_ack_id=ident
+                await pipe.send_json(dict(type="output",id=ident,**self.output(),camera={k:self.c[k] for k in ("resolution","quality","mirror","flip","exposureAuto","exposure")},video=self.c["video"]))
+                await asyncio.wait_for(self.pipe_ack,.5)
+                self.board_ok=True
+            except Exception as exc:
+                self.board_ok=False;self.stop()
+                if not pipe.closed: await pipe.close()
+                raise RuntimeError("Hardware pipe unavailable") from exc
+            finally: self.pipe_ack=None
     def state(self):
         return dict(type="roverState",state=dict(drivingMode=self.board_ok,dockAssist=None,docking=None,docked=None,battery=dict.fromkeys(("percent","charging","low","critical","needsCharge")),headlightOn=self.light if self.board_ok else None,laserOn=None))
     def hello(self):
@@ -88,7 +94,7 @@ class Rover:
     async def heartbeat(self):
         last=None
         while True:
-            if self.config_ready() and not self.updating:
+            if self.c["token"] and not self.updating:
                 if not self.connected and time.monotonic()>self.test_until: self.stop()
                 try: await self.apply()
                 except RuntimeError: pass
@@ -120,15 +126,14 @@ class Rover:
             await asyncio.sleep(2)
     async def video(self):
         while True:
-            if not self.config_ready() or not self.c["video"] or self.updating:
+            if not self.c["token"] or not self.c["video"] or self.updating or not self.video_pipe:
                 self.video_status="disabled";await asyncio.sleep(1);continue
             c=self.c.copy();g=self.generation
             proc=None
             try:
-                async with self.session.post("http://"+c["board"]+"/camera",json={k:c[k] for k in ("resolution","quality","mirror","flip","exposureAuto","exposure")},auth=BasicAuth("admin",c["token"])) as response: response.raise_for_status()
                 Path("/tmp/preview.jpg").unlink(missing_ok=True)
-                args=["ffmpeg","-nostdin","-loglevel","warning","-rw_timeout","5000000","-f","mpjpeg","-i",f'http://{c["board"]}:81/stream']
-                if not self.maintenance:
+                args=["ffmpeg","-nostdin","-loglevel","warning","-rw_timeout","5000000","-f","mpjpeg","-i","http://127.0.0.1:8080/internal/mjpeg"]
+                if not self.maintenance and c["host"]:
                     args+=["-an","-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-r",str(c["fps"]),"-crf",str(c["crf"]),"-g",str(c["fps"])]
                     if c["bitrate"]: args+=["-maxrate",str(c["bitrate"])+"k","-bufsize",str(c["bitrate"])+"k"]
                     args+=["-f","rtsp","-rtsp_transport","tcp",f'rtsp://{c["host"]}:8554/{c["name"]}']
@@ -141,7 +146,7 @@ class Rover:
                 self.video_status="waiting for frames"
                 started=time.monotonic()
                 try:
-                    while proc.returncode is None and g==self.generation and not self.updating:
+                    while proc.returncode is None and g==self.generation and not self.updating and self.video_pipe:
                         p=Path("/tmp/preview.jpg")
                         fresh=p.exists() and time.time()-p.stat().st_mtime<5
                         self.video_status=("preview only" if self.maintenance else "encoding") if fresh else "waiting for frames"
@@ -165,7 +170,10 @@ ADMIN=os.environ.get("ADMIN_PASSWORD","")
 if len(ADMIN)<8: raise RuntimeError("Set ADMIN_PASSWORD to at least eight characters")
 @web.middleware
 async def auth(req,handler):
-    if req.path=="/health": return await handler(req)
+    if req.path in ("/health","/pipe/control","/pipe/video"): return await handler(req)
+    if req.path=="/internal/mjpeg":
+        if req.remote!="127.0.0.1": return web.Response(status=403)
+        return await handler(req)
     if req.method=="POST" and req.content_type!="application/json": return web.Response(status=415)
     expected="Basic "+base64.b64encode(("admin:"+ADMIN).encode()).decode()
     if not secrets.compare_digest(req.headers.get("Authorization",""),expected): return web.Response(status=401,headers={"WWW-Authenticate":'Basic realm="RoverD"'})
@@ -179,10 +187,13 @@ async def change_config(c, close_manager=True):
         try:
             if r.control: await r.control.close()
             if close_manager and r.manager: await r.manager.close()
-            if r.config_ready():
+            if r.pipe:
                 try: await r.apply()
                 except RuntimeError: pass
-            save(c);r.c=c;r.angle=c["tiltHome"];r.board_ok=False
+            save(c);old_token=r.c["token"];r.c=c;r.angle=c["tiltHome"];r.board_ok=False
+            if old_token!=c["token"]:
+                if r.pipe: await r.pipe.close()
+                if r.video_pipe: await r.video_pipe.close()
             r.log("Configuration saved")
         finally: r.updating=False
 async def configure(req):
@@ -201,18 +212,14 @@ async def reset(req):
             if r.config_ready():
                 try: await r.apply()
                 except RuntimeError: pass
+            if r.pipe: await r.pipe.close()
+            if r.video_pipe: await r.video_pipe.close()
             PATH.unlink(missing_ok=True);r.c=DEFAULT.copy();r.angle=0;r.light=False;r.board_ok=False
             r.log("Container settings reset")
         finally:r.updating=False
     return web.json_response({"ok":True})
 async def status(req):
-    board={}
-    if r.config_ready():
-        try:
-            async with r.session.get("http://"+r.c["board"]+"/status",auth=BasicAuth("admin",r.c["token"])) as response:
-                response.raise_for_status();board=await response.json()
-        except Exception: pass
-    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=board,maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
+    return web.json_response(dict(mrr=r.connected,hardware=r.board_ok,video=r.video_status,board=r.pipe_status if r.pipe else {},maintenance=r.maintenance,management=r.management_connected,events=list(r.events),firmware=os.getenv("FIRMWARE_VERSION","bundled")))
 async def config(req): return web.json_response(r.c)
 async def preview(req):
     p=Path("/tmp/preview.jpg")
@@ -224,12 +231,12 @@ async def maintenance(req):
     if type(d.get("enabled")) is not bool: return web.Response(status=400)
     r.stop();r.test_until=0;r.maintenance=d["enabled"];r.generation+=1
     if r.control: await r.control.close()
-    if r.config_ready():
+    if r.pipe:
         try: await r.apply()
         except RuntimeError: pass
     return web.json_response({"ok":True})
 async def test(req):
-    if not r.maintenance or not r.config_ready() or r.updating: return web.Response(status=409,text="Enter maintenance mode first")
+    if not r.maintenance or not r.pipe or r.updating: return web.Response(status=409,text="Enter maintenance mode first")
     d=await req.json()
     try:
         l,rr,a,light=d["left"],d["right"],d["angle"],d["light"]
@@ -239,14 +246,16 @@ async def test(req):
     try: await r.apply()
     except RuntimeError as e: return web.Response(status=503,text=str(e))
     return web.json_response({"ok":True})
-def config_partition(ssid,password,token,hostname):
+def config_partition(ssid,password,token,hostname,server,port):
     if not isinstance(ssid,str) or not 1<=len(ssid.encode())<=32: raise ValueError("SSID must be 1–32 bytes")
     if not isinstance(password,str) or len(password.encode())>63 or (password and len(password.encode())<8): raise ValueError("Wi-Fi password must be blank or 8–63 bytes")
     if not re.fullmatch(r"[a-f0-9]{48}",token): raise ValueError("Invalid hardware token")
     if not re.fullmatch(r"[a-z0-9-]{1,32}",hostname): raise ValueError("Invalid hostname")
-    payload=b"ROVERCFG1\\n"+json.dumps(dict(ssid=ssid,password=password,token=token,hostname=hostname),ensure_ascii=False,separators=(",",":")).encode()+b"\\0"
+    if not isinstance(server,str) or not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}",server) or server in ("localhost","127.0.0.1","0.0.0.0"): raise ValueError("Enter a container LAN IP or hostname reachable by ESP32")
+    if type(port) is not int or not 1<=port<=65535: raise ValueError("Invalid hardware port")
+    payload=b"ROVERCFG1\n"+json.dumps(dict(ssid=ssid,password=password,token=token,hostname=hostname,server=server,port=port),ensure_ascii=False,separators=(",",":")).encode()+b"\0"
     if len(payload)>1024: raise ValueError("Configuration too large")
-    return payload.ljust(4096,b"\\xff")
+    return payload.ljust(4096,b"\xff")
 
 async def prepare_flash(req):
     if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
@@ -254,7 +263,7 @@ async def prepare_flash(req):
         d=await req.json()
         token=secrets.token_hex(24)
         hostname="esp32-rover-"+secrets.token_hex(4)
-        block=config_partition(d["ssid"],d["password"],token,hostname)
+        block=config_partition(d["ssid"],d["password"],token,hostname,d["server"],d["port"])
         # Keep per-install secrets out of image layers, logs and shared firmware files.
         return web.json_response(dict(config=base64.b64encode(block).decode(),token=token,hostname=hostname),headers={"Cache-Control":"no-store"})
     except (ValueError,KeyError,TypeError) as e: return web.Response(status=400,text=str(e))
@@ -263,12 +272,68 @@ async def enroll_flash(req):
     if not r.maintenance: return web.Response(status=409,text="Enter maintenance first")
     try:
         d=await req.json()
-        token=d["token"];hostname=d["hostname"];board=d["board"]
+        token=d["token"];hostname=d["hostname"]
         if not re.fullmatch(r"[a-f0-9]{48}",token) or not re.fullmatch(r"esp32-rover-[a-f0-9]{8}",hostname): raise ValueError("Invalid enrollment")
-        if board!=hostname+".local": board=str(ipaddress.IPv4Address(board))
-        await change_config(dict(r.c,board=board,token=token))
+        await change_config(dict(r.c,board="",token=token))
+        if r.pipe: await r.pipe.close()
+        if r.video_pipe: await r.video_pipe.close()
     except (ValueError,TypeError,KeyError,OSError) as e: return web.Response(status=400,text=str(e))
     return web.json_response({"ok":True})
+
+def pipe_auth(req):
+    expected=r.c["token"]
+    return bool(expected) and secrets.compare_digest(req.headers.get("Authorization",""),"Bearer "+expected)
+async def pipe_control(req):
+    if not pipe_auth(req): return web.Response(status=401)
+    ws=web.WebSocketResponse(heartbeat=5,max_msg_size=4096)
+    await ws.prepare(req)
+    old=r.pipe;r.stop();r.board_ok=False;r.pipe=ws;r.pipe_status={}
+    if old: await old.close()
+    r.log("ESP32 control pipe connected")
+    try:
+        async for msg in ws:
+            if msg.type!=WSMsgType.TEXT: continue
+            try: d=json.loads(msg.data)
+            except ValueError: continue
+            if not isinstance(d,dict) or r.pipe is not ws: continue
+            if d.get("type")=="status" and d.get("protocol")==2: r.pipe_status=d
+            elif d.get("type")=="ack" and d.get("id")==getattr(r,"pipe_ack_id",None) and r.pipe_ack and not r.pipe_ack.done():
+                if d.get("ok") is True: r.pipe_ack.set_result(True)
+                else: r.pipe_ack.set_exception(RuntimeError("Board rejected output"))
+    finally:
+        if r.pipe is ws:
+            r.pipe=None;r.board_ok=False;r.stop();r.pipe_status={}
+            if r.pipe_ack and not r.pipe_ack.done(): r.pipe_ack.set_exception(RuntimeError("Disconnected"))
+            r.log("ESP32 control pipe disconnected")
+    return ws
+async def pipe_video(req):
+    if not pipe_auth(req): return web.Response(status=401)
+    ws=web.WebSocketResponse(heartbeat=10,max_msg_size=524288)
+    await ws.prepare(req)
+    old=r.video_pipe;r.video_pipe=ws;r.frame=None
+    if old: await old.close()
+    try:
+        async for msg in ws:
+            if r.video_pipe is not ws: break
+            if msg.type==WSMsgType.BINARY and msg.data.startswith(b"\xff\xd8") and msg.data.endswith(b"\xff\xd9"):
+                r.frame=msg.data;r.frame_seq+=1;r.frame_time=time.monotonic();r.frame_event.set()
+    finally:
+        if r.video_pipe is ws: r.video_pipe=None;r.frame=None;r.frame_event.set()
+    return ws
+async def internal_mjpeg(req):
+    resp=web.StreamResponse(headers={"Content-Type":"multipart/x-mixed-replace; boundary=frame"})
+    await resp.prepare(req)
+    seq=-1
+    try:
+        while r.video_pipe:
+            if seq==r.frame_seq or r.frame is None:
+                r.frame_event.clear()
+                await asyncio.wait_for(r.frame_event.wait(),5)
+                continue
+            frame=r.frame;seq=r.frame_seq
+            await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "+str(len(frame)).encode()+b"\r\n\r\n"+frame+b"\r\n")
+    except (ConnectionError,asyncio.TimeoutError): pass
+    return resp
 
 async def manifest(req):
     return web.json_response({"name":"ESP32-CAM RoverD hardware pipe","version":os.getenv("FIRMWARE_VERSION","bundled"),"new_install_prompt_erase":False,"builds":[{"chipFamily":"ESP32","parts":[{"path":"merged.bin","offset":0}]}]},headers={"Cache-Control":"no-store"})
@@ -314,13 +379,13 @@ async def lifecycle(app):
         tasks=[asyncio.create_task(f()) for f in (r.heartbeat,r.mrr,r.video,management_loop)]
         yield
         r.connected=False;r.stop()
-        if r.config_ready():
+        if r.pipe:
             try: await r.apply()
             except RuntimeError: pass
         for t in tasks:t.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 app=web.Application(middlewares=[auth],client_max_size=16384)
-app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.post("/prepare-flash",prepare_flash),web.post("/enroll-flash",enroll_flash),web.get("/health",health),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
+app.add_routes([web.get("/",index),web.post("/save",configure),web.get("/status",status),web.get("/config",config),web.post("/prepare-flash",prepare_flash),web.post("/enroll-flash",enroll_flash),web.get("/health",health),web.get("/pipe/control",pipe_control),web.get("/pipe/video",pipe_video),web.get("/internal/mjpeg",internal_mjpeg),web.get("/backup",backup),web.post("/reset",reset),web.get("/preview",preview),web.post("/maintenance",maintenance),web.post("/test",test),web.get("/firmware/manifest.json",manifest),web.get("/firmware/{name}",firmware)])
 app.router.add_static("/assets/", "/app/assets") if Path("/app/assets").is_dir() else None
 app.cleanup_ctx.append(lifecycle)
 def tls_context():

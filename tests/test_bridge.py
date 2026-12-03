@@ -23,8 +23,8 @@ class Tests(unittest.TestCase):
 
     def test_config_partition(self):
         import json
-        data=bridge.config_partition("Test WiFi","password123","a"*48,"esp32-rover-test")
+        data=bridge.config_partition("Test WiFi","password123","a"*48,"esp32-rover-test","192.168.1.10",8080)
         self.assertEqual(len(data),4096)
-        self.assertTrue(data.startswith(b"ROVERCFG1\\n"))
-        self.assertEqual(json.loads(data[10:].split(b"\\0",1)[0])["ssid"],"Test WiFi")
-        with self.assertRaises(ValueError):bridge.config_partition("x"*33,"password123","a"*48,"test")
+        self.assertTrue(data.startswith(b"ROVERCFG1\n"))
+        self.assertEqual(json.loads(data[10:].split(b"\0",1)[0])["ssid"],"Test WiFi")
+        with self.assertRaises(ValueError):bridge.config_partition("x"*33,"password123","a"*48,"test","192.168.1.10",8080)
