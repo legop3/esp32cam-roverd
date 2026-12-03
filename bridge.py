@@ -408,11 +408,13 @@ def tls_context():
     return ctx
 
 async def serve():
+    context=await asyncio.to_thread(tls_context)
     runner=web.AppRunner(app)
     await runner.setup()
     try:
         await web.TCPSite(runner,"0.0.0.0",8080).start()
-        await web.TCPSite(runner,"0.0.0.0",8443,ssl_context=tls_context()).start()
+        await web.TCPSite(runner,"0.0.0.0",8443,ssl_context=context).start()
+        LOG.info("HTTP and HTTPS listeners ready on ports 8080 and 8443")
         await asyncio.Event().wait()
     finally: await runner.cleanup()
 
