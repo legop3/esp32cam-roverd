@@ -1,0 +1,5 @@
+services:
+  video:
+    image: jrottenberg/ffmpeg:6.1-alpine
+    restart: unless-stopped
+    command: ["-nostdin","-rw_timeout","5000000","-f","mpjpeg","-i","http://${CAMERA_HOST}:81/stream","-an","-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-g","15","-f","rtsp","-rtsp_transport","tcp","rtsp://${MRR_HOST}:8554/${ROVER_NAME}"]

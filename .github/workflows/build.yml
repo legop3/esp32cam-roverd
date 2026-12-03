@@ -1,0 +1,16 @@
+name: Firmware
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install platformio==6.1.18
+      - run: pio run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32cam-firmware
+          path: .pio/build/esp32cam/*.bin
